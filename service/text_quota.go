@@ -426,7 +426,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 		}
 		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
-		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
+		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens, tieredOverrideParams(relayInfo, billingUsage, summary.IsClaudeUsageSemantic)...)
 		if tieredOk {
 			tieredBillingApplied = true
 			tieredResult = tieredRes

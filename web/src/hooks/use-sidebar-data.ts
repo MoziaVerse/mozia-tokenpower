@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   Activity,
+  BadgePercent,
   Box,
   ClipboardList,
   CreditCard,
@@ -156,6 +157,11 @@ export function useSidebarData(): SidebarData {
             title: t('Subscriptions'),
             url: '/subscriptions',
             icon: CreditCard,
+          },
+          {
+            title: t('Price Books & Discounts'),
+            url: '/price-books',
+            icon: BadgePercent,
           },
           {
             title: t('System Info'),

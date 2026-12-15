@@ -259,7 +259,23 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	if pinnedPlugin.Plugin != nil {
 		pluginKey = pinnedPlugin.Plugin.Meta.Key
 	}
-	exprStr, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
+	exprStr, overridden, exists := billing_setting.ResolveTaskBillingExprWithSource(pluginKey, modelName, info.UpstreamModelName)
+	exprTargetModel := modelName
+	if !overridden && billing_setting.GetBillingMode(modelName) != billing_setting.BillingModeTieredExpr && info.UpstreamModelName != "" {
+		exprTargetModel = info.UpstreamModelName
+	}
+	exprScale := billing_setting.GetExprBaseUnitScaleForModel(exprTargetModel, exprStr)
+	resolvedCustomer := model.ResolveMoziaCustomerPricing(info.UserId, modelName, modelName)
+	if resolvedCustomer.Mode == model.MoziaPriceBookItemModeCustomExpr && strings.TrimSpace(resolvedCustomer.CustomExpr) != "" && billingexpr.UsedVars(resolvedCustomer.CustomExpr)["u"] {
+		exprStr = resolvedCustomer.CustomExpr
+		overridden = true
+		exists = true
+		if customScale, scaleOk := billing_setting.CurrencyToBaseUnitScale(resolvedCustomer.CustomCurrency); scaleOk && customScale > 0 {
+			exprScale = customScale
+		} else {
+			exprScale = 1.0
+		}
+	}
 	useTiered := exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
 	if useTiered {
 		provider, supported := adaptor.(channel.TaskUsageFactsProvider)
@@ -293,10 +309,31 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			return nil, service.TaskErrorWrapper(runErr, "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
 		}
 		groupRatioInfo := helper.HandleGroupRatio(c, info)
-		quota, clamp := common.QuotaRoundChecked(cost * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
+		if resolvedCustomer.Mode == model.MoziaPriceBookItemModeCustomExpr && resolvedCustomer.HasOverride && resolvedCustomer.OverrideDiscount > 0 {
+			baseExpr, _, baseExists := billing_setting.ResolveTaskBillingExprWithSource(pluginKey, modelName, info.UpstreamModelName)
+			if baseExists && !billingexpr.UsesChatQuantities(baseExpr) {
+				if baseCost, _, baseErr := billingexpr.RunExprWithRequest(baseExpr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts}); baseErr == nil && baseCost >= 0 {
+					baseScale := billing_setting.GetExprBaseUnitScaleForModel(exprTargetModel, baseExpr)
+					baseQPU := common.QuotaPerUnit * baseScale
+					overrideRatio := groupRatioInfo.BaseGroupRatio * resolvedCustomer.OverrideDiscount
+					overrideQuota, _ := common.QuotaRoundChecked(baseCost * baseQPU * overrideRatio)
+					customQPU := common.QuotaPerUnit * exprScale
+					customQuota, _ := common.QuotaRoundChecked(cost * customQPU * groupRatioInfo.GroupRatio)
+					if overrideQuota < customQuota {
+						exprStr = baseExpr
+						exprScale = baseScale
+						cost = baseCost
+						groupRatioInfo.UserModelRatio = resolvedCustomer.OverrideDiscount
+						groupRatioInfo.GroupRatio = overrideRatio
+					}
+				}
+			}
+		}
+		effectiveQuotaPerUnit := common.QuotaPerUnit * exprScale
+		quota, clamp := common.QuotaRoundChecked(cost * effectiveQuotaPerUnit * groupRatioInfo.GroupRatio)
 		noteTaskQuotaClamp(info, clamp)
 		priceData = types.PriceData{Quota: quota, QuotaToPreConsume: quota, GroupRatioInfo: groupRatioInfo}
-		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * common.QuotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: common.QuotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * effectiveQuotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: effectiveQuotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
 	} else {
 		priceData, err = helper.ModelPriceHelperPerCall(c, info)
 		if err != nil {

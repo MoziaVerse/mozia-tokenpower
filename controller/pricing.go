@@ -6,6 +6,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -33,6 +34,33 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 		}
 	}
 	return filtered
+}
+
+// The filtered slice contains value copies. Never mutate the shared catalog
+// or the group ratios of another model when applying customer prices.
+func applyCustomerPricing(pricing []model.Pricing, groups map[string]float64, userID int) {
+	for i := range pricing {
+		item := &pricing[i]
+		resolved := model.ResolveMoziaCustomerPricing(userID, item.ModelName, item.ModelName)
+		factor := resolved.OfficialFactor
+		if resolved.Mode == model.MoziaPriceBookItemModeCustomExpr {
+			item.BillingMode = billing_setting.BillingModeTieredExpr
+			item.BillingExpr = resolved.CustomExpr
+			item.BillingPluginVariants = nil
+			if scale, ok := billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency); ok {
+				factor = scale
+			}
+		} else if item.BillingExpr != "" {
+			factor *= billing_setting.GetExprBaseUnitScaleForModel(item.ModelName, item.BillingExpr)
+		}
+		if factor == 1 {
+			continue
+		}
+		item.GroupRatio = make(map[string]float64, len(groups))
+		for group, ratio := range groups {
+			item.GroupRatio[group] = ratio * factor
+		}
+	}
 }
 
 func GetPricing(c *gin.Context) {
@@ -64,6 +92,8 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
+	applyCustomerPricing(pricing, groupRatio, c.GetInt("id"))
+	c.Header("Cache-Control", "private, no-store")
 	c.JSON(200, gin.H{
 		"success":            true,
 		"data":               pricing,

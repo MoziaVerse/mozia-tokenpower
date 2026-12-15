@@ -25,6 +25,7 @@ type PricingPluginVariant struct {
 }
 
 type Pricing struct {
+	GroupRatio             map[string]float64                   `json:"group_ratio,omitempty"`
 	BillingPluginVariants  []PricingPluginVariant               `json:"billing_plugin_variants,omitempty"`
 	ModelName              string                               `json:"model_name"`
 	Description            string                               `json:"description,omitempty"`

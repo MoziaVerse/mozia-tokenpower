@@ -376,8 +376,15 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
+		&MoziaPriceBook{},
+		&MoziaPriceBookItem{},
+		&MoziaUserPriceBookBinding{},
+		&MoziaUserPriceOverride{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := MigrateMoziaPricingFoundation(); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {

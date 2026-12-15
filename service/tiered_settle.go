@@ -185,6 +185,14 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
 	}
 
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+	if alternate := relayInfo.OverrideBillingSnapshot; alternate != nil {
+		ratio := relayInfo.PriceData.GroupRatioInfo.BaseGroupRatio * relayInfo.OverrideBillingDiscount
+		amount, err := billingexpr.QuotaRoundStrict(alternate.EstimatedQuotaBeforeGroup * ratio)
+		if err != nil {
+			return nil, err
+		}
+		alternate.GroupRatio, alternate.EstimatedQuotaAfterGroup = ratio, amount
+	}
 	if snap.GroupRatio == groupRatio {
 		return snap, nil
 	}
@@ -227,10 +235,14 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 	// initial group was free so downstream state stays consistent.
 	relayInfo.PriceData.FreeModel = false
 
-	if relayInfo.Billing == nil {
-		return PreConsumeBilling(c, snap.EstimatedQuotaAfterGroup, relayInfo)
+	reserve := snap.EstimatedQuotaAfterGroup
+	if alt := relayInfo.OverrideBillingSnapshot; alt != nil {
+		reserve = min(reserve, alt.EstimatedQuotaAfterGroup)
 	}
-	if err := relayInfo.Billing.Reserve(snap.EstimatedQuotaAfterGroup); err != nil {
+	if relayInfo.Billing == nil {
+		return PreConsumeBilling(c, reserve, relayInfo)
+	}
+	if err := relayInfo.Billing.Reserve(reserve); err != nil {
 		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 	}
 	relayInfo.FinalPreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()
@@ -241,7 +253,7 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 // computes the actual quota using the captured BillingSnapshot. Returns:
 //   - ok=true, quota, result  when tiered billing applies
 //   - ok=false, 0, nil        when it doesn't (caller should fall through to existing logic)
-func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenParams) (ok bool, quota int, result *billingexpr.TieredResult) {
+func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenParams, alternateParams ...billingexpr.TokenParams) (ok bool, quota int, result *billingexpr.TieredResult) {
 	snap := relayInfo.TieredBillingSnapshot
 	if snap == nil || snap.BillingMode != "tiered_expr" {
 		return false, 0, nil
@@ -271,6 +283,18 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 	// (text, audio, WSS) consumes the returned quota. First non-nil wins.
 	noteQuotaClamp(relayInfo, tr.Clamp)
 
+	if overrideSnap := relayInfo.OverrideBillingSnapshot; overrideSnap != nil {
+		if len(alternateParams) > 0 {
+			params = alternateParams[0]
+		}
+		if overrideRes, overrideErr := billingexpr.ComputeTieredQuotaWithRequest(overrideSnap, params, requestInput); overrideErr == nil {
+			noteQuotaClamp(relayInfo, overrideRes.Clamp)
+			if overrideRes.ActualQuotaAfterGroup < tr.ActualQuotaAfterGroup {
+				return true, overrideRes.ActualQuotaAfterGroup, &overrideRes
+			}
+		}
+	}
+
 	return true, tr.ActualQuotaAfterGroup, &tr
 }
 
@@ -282,4 +306,14 @@ func isFixedPriceSettlement(info *relaycommon.RelayInfo, result *billingexpr.Tie
 	}
 	snap := info.TieredBillingSnapshot
 	return snap != nil && snap.BillingMode == "tiered_expr" && snap.EstimatedBillingUnit == billingexpr.BillingUnitRequest
+}
+
+// A contract and an offer may price different token dimensions. Normalize the
+// same upstream usage against each expression rather than sharing the primary
+// expression's cache/audio token split with the competing quote.
+func tieredOverrideParams(info *relaycommon.RelayInfo, usage *dto.Usage, claude bool) []billingexpr.TokenParams {
+	if snap := info.OverrideBillingSnapshot; snap != nil {
+		return []billingexpr.TokenParams{BuildTieredTokenParams(usage, claude, billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash))}
+	}
+	return nil
 }

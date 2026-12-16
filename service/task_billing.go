@@ -68,6 +68,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	if snap := info.TieredBillingSnapshot; snap != nil {
 		other.SetPublic("billing_mode", "tiered_expr")
 		other.SetPublic("expr_b64", base64.StdEncoding.EncodeToString([]byte(snap.ExprString)))
+		other.SetPublic("quota_per_unit", snap.QuotaPerUnit)
 		other.SetPublic("matched_tier", snap.EstimatedTier)
 		if len(snap.UsageFacts) > 0 {
 			other.SetPublic("usage_facts", snap.UsageFacts)
@@ -165,6 +166,7 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 		if snap := bc.TieredSnapshot; snap != nil {
 			other.SetPublic("billing_mode", "tiered_expr")
 			other.SetPublic("expr_b64", base64.StdEncoding.EncodeToString([]byte(snap.ExprString)))
+			other.SetPublic("quota_per_unit", snap.QuotaPerUnit)
 			other.SetPublic("matched_tier", snap.EstimatedTier)
 			if len(snap.UsageFacts) > 0 {
 				other.SetPublic("usage_facts", snap.UsageFacts)
@@ -444,9 +446,29 @@ func EvaluateTaskCompletionUsage(snap *billingexpr.BillingSnapshot, facts map[st
 	usage := make(map[string]any, len(snap.UsageFacts)+len(facts))
 	maps.Copy(usage, snap.UsageFacts)
 	maps.Copy(usage, facts)
-	result, err := billingexpr.ComputeTieredQuotaWithRequest(snap, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: usage})
-	if err == nil && (result.ActualQuotaBeforeGroup < 0 || math.IsNaN(result.ActualQuotaBeforeGroup)) {
-		err = fmt.Errorf("task completion expression produced an invalid cost")
+	var best billingexpr.TieredResult
+	for _, quote := range []*billingexpr.BillingSnapshot{snap, snap.AlternateTaskQuote} {
+		if quote == nil {
+			continue
+		}
+		result, err := billingexpr.ComputeTieredQuotaWithRequest(quote, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: usage})
+		if err != nil {
+			return billingexpr.TieredResult{}, nil, err
+		}
+		if result.ActualQuotaBeforeGroup < 0 || math.IsNaN(result.ActualQuotaBeforeGroup) {
+			return billingexpr.TieredResult{}, nil, fmt.Errorf("task completion expression produced an invalid cost")
+		}
+		if best.Snapshot == nil || result.ActualQuotaAfterGroup < best.ActualQuotaAfterGroup {
+			best = result
+		}
 	}
-	return result, usage, err
+	return best, usage, nil
+}
+
+func SettledTaskQuote(result billingexpr.TieredResult, usage map[string]any) *billingexpr.BillingSnapshot {
+	quote := *result.Snapshot
+	quote.AlternateTaskQuote = nil
+	quote.UsageFacts = usage
+	quote.EstimatedTier = result.MatchedTier
+	return &quote
 }

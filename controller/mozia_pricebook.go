@@ -171,6 +171,15 @@ func DeleteMoziaPriceBookItem(c *gin.Context) {
 }
 
 func GetMoziaUserPriceBookBindings(c *gin.Context) {
+	if c.Query("view") == "options" {
+		options, err := model.ListMoziaBindingOptions()
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, options)
+		return
+	}
 	bindings, err := model.ListMoziaUserPriceBookBindings()
 	if err != nil {
 		common.ApiError(c, err)
@@ -286,106 +295,6 @@ func DeleteMoziaUserPriceOverride(c *gin.Context) {
 		"source":     source,
 	})
 	common.ApiSuccess(c, nil)
-}
-
-// ---------------------------------------------------------------------------
-// Scenario-Pack Compatibility Adapter (/api/mozia/user-model-ratio)
-// Keeps Matrix scenario-pack provisioning and expiration seamless on top of
-// MoziaUserPriceOverride while rejecting retired channel-scoped discounts.
-// ---------------------------------------------------------------------------
-
-type compatScenarioPackOverrideRow struct {
-	UserId    int     `json:"user_id"`
-	Scope     string  `json:"scope"`
-	Model     string  `json:"model"`
-	Ratio     float64 `json:"ratio"`
-	Source    string  `json:"source,omitempty"`
-	ExpiresAt int64   `json:"expires_at,omitempty"`
-	Username  string  `json:"username"`
-}
-
-func GetCompatScenarioPackOverrides(c *gin.Context) {
-	rows, err := model.ListActiveMoziaUserPriceOverrides(0)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	out := make([]compatScenarioPackOverrideRow, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, compatScenarioPackOverrideRow{
-			UserId:    r.UserId,
-			Scope:     "model",
-			Model:     r.ModelName,
-			Ratio:     r.OfficialDiscount,
-			Source:    r.Source,
-			ExpiresAt: r.ExpiresAt,
-			Username:  r.Username,
-		})
-	}
-	common.ApiSuccess(c, out)
-}
-
-func UpsertCompatScenarioPackOverride(c *gin.Context) {
-	var request struct {
-		UserId    int     `json:"user_id"`
-		Scope     string  `json:"scope"`
-		Model     string  `json:"model"`
-		Ratio     float64 `json:"ratio"`
-		Source    string  `json:"source"`
-		ExpiresAt int64   `json:"expires_at"`
-	}
-	if err := c.ShouldBindJSON(&request); err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	scope := strings.ToLower(strings.TrimSpace(request.Scope))
-	if scope != "" && scope != "model" {
-		common.ApiErrorMsg(c, "channel scope has been removed; only model price overrides are supported")
-		return
-	}
-	override := model.NormalizeMoziaUserPriceOverride(model.MoziaUserPriceOverride{
-		UserId:           request.UserId,
-		ModelName:        request.Model,
-		Source:           request.Source,
-		OfficialDiscount: request.Ratio,
-		ExpiresAt:        request.ExpiresAt,
-	})
-	if err := model.ValidateMoziaUserPriceOverride(override); err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	if _, err := model.GetUserById(override.UserId, false); err != nil {
-		common.ApiErrorMsg(c, "User not found")
-		return
-	}
-	saved, err := model.UpsertMoziaUserPriceOverride(override)
-	if err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	recordManageAuditFor(c, saved.UserId, "mozia.user_price_override.upsert", map[string]any{
-		"model_name":        saved.ModelName,
-		"official_discount": saved.OfficialDiscount,
-		"source":            saved.Source,
-		"expires_at":        saved.ExpiresAt,
-	})
-	common.ApiSuccess(c, compatScenarioPackOverrideRow{
-		UserId:    saved.UserId,
-		Scope:     "model",
-		Model:     saved.ModelName,
-		Ratio:     saved.OfficialDiscount,
-		Source:    saved.Source,
-		ExpiresAt: saved.ExpiresAt,
-	})
-}
-
-func DeleteCompatScenarioPackOverride(c *gin.Context) {
-	scope := strings.ToLower(strings.TrimSpace(c.Query("scope")))
-	if scope != "" && scope != "model" {
-		common.ApiErrorMsg(c, "channel scope has been removed; only model price overrides are supported")
-		return
-	}
-	DeleteMoziaUserPriceOverride(c)
 }
 
 // GetModelPricingOptions returns only the two public pricing settings required by

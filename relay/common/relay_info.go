@@ -248,9 +248,9 @@ func (info *RelayInfo) UpdateImageCount(count int64) {
 	if info.PriceData.UsePrice {
 		info.PriceData.AddOtherRatio("n", float64(count))
 	}
-	if info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.EstimatedImageCount != nil {
-		n := int(count)
-		info.BillingImageCount = &n
+	if info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.EstimatedImageCount != nil || info.OverrideBillingSnapshot != nil && info.OverrideBillingSnapshot.EstimatedImageCount != nil {
+		quantity := int(count)
+		info.BillingImageCount = &quantity
 	}
 }
 
@@ -260,6 +260,9 @@ func (info *RelayInfo) RequestedImageCount() int {
 	}
 	if info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.EstimatedImageCount != nil {
 		return *info.TieredBillingSnapshot.EstimatedImageCount
+	}
+	if info.OverrideBillingSnapshot != nil && info.OverrideBillingSnapshot.EstimatedImageCount != nil {
+		return *info.OverrideBillingSnapshot.EstimatedImageCount
 	}
 	if count, ok := info.PriceData.OtherRatios()["n"]; ok && count >= 1 && count <= dto.MaxImageN {
 		return int(count)

@@ -79,6 +79,7 @@ import {
   deleteMoziaUserPriceBookBinding,
   deleteMoziaUserPriceOverride,
   getMoziaOfficialPricingSnapshot,
+  getMoziaBindingOptions,
   getMoziaPriceBooks,
   getMoziaPublicModelCatalog,
   getMoziaUserPriceBookBindings,
@@ -222,6 +223,11 @@ export function MoziaPriceBooksSection() {
     queryFn: getMoziaPublicModelCatalog,
     staleTime: 60_000,
   })
+  const optionsQuery = useQuery({
+    queryKey: [...priceBindingsQueryKey, 'options'],
+    queryFn: getMoziaBindingOptions,
+    enabled: canReadUserPricing && !canReadBooks,
+  })
   const bindingsQuery = useQuery({
     queryKey: priceBindingsQueryKey,
     queryFn: getMoziaUserPriceBookBindings,
@@ -267,6 +273,9 @@ export function MoziaPriceBooksSection() {
     })
   }, [booksQuery.data])
 
+  const bindingBooks = canReadBooks
+    ? books.filter((book) => book.enabled)
+    : (optionsQuery.data ?? [])
   const filteredRailBooks = useMemo(() => {
     const term = bookRailSearch.trim().toLowerCase()
     if (!term) return books
@@ -321,7 +330,7 @@ export function MoziaPriceBooksSection() {
 
   const filteredOverrides = useMemo(() => {
     const term = overrideSearch.trim().toLowerCase()
-    const nowSec = Math.floor(Date.now() / 1000)
+    const nowSec = Math.floor(overridesQuery.dataUpdatedAt / 1000)
     return overrides.filter((item) => {
       const normalizedSource = item.source || 'manual'
       if (
@@ -343,7 +352,13 @@ export function MoziaPriceBooksSection() {
         item.note.toLowerCase().includes(term)
       )
     })
-  }, [overrideExpiryFilter, overrideSearch, overrideSourceFilter, overrides])
+  }, [
+    overrideExpiryFilter,
+    overrideSearch,
+    overrideSourceFilter,
+    overrides,
+    overridesQuery.dataUpdatedAt,
+  ])
 
   const saveBookMutation = useMutation({
     mutationFn: async (values: PriceBookFormValues) => {
@@ -466,12 +481,14 @@ export function MoziaPriceBooksSection() {
       void officialPricingQuery.refetch()
     }
     if (canReadUserPricing) {
+      if (!canReadBooks) void optionsQuery.refetch()
       void bindingsQuery.refetch()
       void overridesQuery.refetch()
     }
   }
 
   const isRefreshing =
+    optionsQuery.isFetching ||
     booksQuery.isFetching ||
     bindingsQuery.isFetching ||
     overridesQuery.isFetching
@@ -522,7 +539,9 @@ export function MoziaPriceBooksSection() {
     : {
         user_id: 0,
         price_book_id:
-          books.find((b) => !b.is_default)?.id ?? selectedBook?.id ?? 0,
+          bindingBooks.find((book) => !book.is_default)?.id ??
+          bindingBooks[0]?.id ??
+          0,
         note: '',
       }
 
@@ -568,7 +587,11 @@ export function MoziaPriceBooksSection() {
         </Button>
       )
     }
-    if (activeTab === 'bindings' && canWriteUserPricing && books.length > 0) {
+    if (
+      activeTab === 'bindings' &&
+      canWriteUserPricing &&
+      bindingBooks.length > 0
+    ) {
       return (
         <Button
           type='button'
@@ -650,7 +673,7 @@ export function MoziaPriceBooksSection() {
                 )
           }
           action={
-            canWriteUserPricing && books.length > 0 ? (
+            canWriteUserPricing && bindingBooks.length > 0 ? (
               <Button
                 type='button'
                 size='sm'
@@ -933,6 +956,10 @@ export function MoziaPriceBooksSection() {
         {renderPrimaryAction()}
       </SettingsPageActionsPortal>
 
+      <p className='text-muted-foreground text-sm'>
+        {t('The group multiplier applies after the lower price is selected.')}
+      </p>
+
       <Tabs
         value={activeTab}
         onValueChange={(next) => setActiveTab(next as PriceWorkspaceTab)}
@@ -1144,7 +1171,7 @@ export function MoziaPriceBooksSection() {
                       )}
                     </p>
                   </div>
-                  {canWriteUserPricing && books.length > 0 ? (
+                  {canWriteUserPricing && bindingBooks.length > 0 ? (
                     <Button
                       type='button'
                       size='sm'
@@ -1181,7 +1208,7 @@ export function MoziaPriceBooksSection() {
                       onChange={(e) => setBindingSearch(e.target.value)}
                     />
                   </div>
-                  {books.length > 0 ? (
+                  {bindingBooks.length > 0 ? (
                     <Select<string>
                       value={bindingBookFilter}
                       onValueChange={(val) => {
@@ -1196,7 +1223,7 @@ export function MoziaPriceBooksSection() {
                           <SelectItem value='all'>
                             {t('All Price Books')}
                           </SelectItem>
-                          {books.map((book) => (
+                          {bindingBooks.map((book) => (
                             <SelectItem key={book.id} value={String(book.id)}>
                               {book.name} ({book.code})
                             </SelectItem>
@@ -1365,7 +1392,7 @@ export function MoziaPriceBooksSection() {
         editing={editingBinding !== null}
         initialUsername={editingBinding?.username}
         pending={saveBindingMutation.isPending}
-        books={books}
+        books={bindingBooks}
         defaultValues={bindingDefaults}
         onOpenChange={(open) => {
           setBindingDialogOpen(open)

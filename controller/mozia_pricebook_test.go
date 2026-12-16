@@ -111,7 +111,30 @@ func performJSONRequest(
 	return recorder
 }
 
-func TestMoziaPriceBookControllerCRUDAndScenarioPackCompatAlias(t *testing.T) {
+func TestCustomerCatalogChoosesOneWholeQuote(t *testing.T) {
+	setupMoziaPriceBookControllerTest(t)
+	operation_setting.USDExchangeRate = 7.3
+	const official = `tier("official", fixed(0.02))`
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"flat":"tiered_expr","tokens":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"flat":"tier(\"official\", fixed(0.02))","tokens":"tier(\"official\", p * 10 + c * 2)"}`,
+	}))
+	groups := map[string]float64{"default": 1, "free": 0}
+	resolved := model.MoziaResolvedCustomerPricing{Mode: model.MoziaPriceBookItemModeCustomExpr, CustomExpr: `tier("contract", fixed(0.016))`, CustomCurrency: "USD", HasOverride: true, OverrideDiscount: 0.5}
+	flat := model.Pricing{ModelName: "flat"}
+	flat.ApplyCustomerPricing(groups, resolved)
+	assert.Equal(t, official, flat.BillingExpr)
+	assert.Equal(t, 0.5, flat.GroupRatio["default"])
+	assert.Zero(t, flat.GroupRatio["free"])
+	assert.Equal(t, 1.0, groups["default"])
+	resolved.CustomExpr = `tier("contract", p * 2 + c * 8)`
+	tokens := model.Pricing{ModelName: "tokens"}
+	tokens.ApplyCustomerPricing(groups, resolved)
+	assert.True(t, tokens.CompareWholeRequest)
+	assert.Equal(t, resolved.CustomExpr, tokens.BillingExpr)
+}
+
+func TestMoziaPriceBookControllerCRUDAndScenarioPack(t *testing.T) {
 	db := setupMoziaPriceBookControllerTest(t)
 	require.NoError(t, db.Create(&model.User{Id: 396, Username: "customer396", Group: "default", Status: common.UserStatusEnabled, AffCode: "U396"}).Error)
 
@@ -126,6 +149,13 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPackCompatAlias(t *testing.T) {
 	require.Len(t, listResp.Data, 1)
 	defaultBookID := listResp.Data[0].Id
 	assert.True(t, listResp.Data[0].IsDefault)
+	options := performJSONRequest(t, http.MethodGet, "/api/mozia/price-books/bindings?view=options", nil, nil, GetMoziaUserPriceBookBindings)
+	var choices struct {
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(options.Body.Bytes(), &choices))
+	require.Len(t, choices.Data, 1)
+	assert.Equal(t, map[string]any{"id": float64(defaultBookID), "name": listResp.Data[0].Name, "code": listResp.Data[0].Code, "is_default": true}, choices.Data[0])
 
 	// Default price book cannot be deleted.
 	delDefault := performJSONRequest(t, http.MethodDelete, "/api/mozia/price-books/1", gin.Params{{Key: "id", Value: strconv.FormatInt(defaultBookID, 10)}}, nil, DeleteMoziaPriceBook)
@@ -183,28 +213,14 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPackCompatAlias(t *testing.T) {
 	assert.InDelta(t, 1.5, catalog[1].GroupRatio["default"], 1e-9)
 	assert.Equal(t, 2.0, groups["default"])
 
-	// 3. Matrix scenario-pack compatibility endpoint (/api/mozia/user-model-ratio/):
-	//    - rejects retired channel scope
-	//    - accepts model scope with source + expires_at, taking MIN(0.62, 0.00001) = 0.00001 without compounding!
-	rejectChan := performJSONRequest(t, http.MethodPost, "/api/mozia/user-model-ratio/", nil, map[string]any{
-		"user_id":    396,
-		"scope":      "channel",
-		"channel_id": 35,
-		"ratio":      0.5,
-	}, UpsertCompatScenarioPackOverride)
-	require.NoError(t, common.Unmarshal(rejectChan.Body.Bytes(), &errResp))
-	assert.False(t, errResp.Success)
-	assert.Contains(t, errResp.Message, "channel scope has been removed")
-
 	futureUnix := time.Now().Add(24 * time.Hour).Unix()
-	packUpsert := performJSONRequest(t, http.MethodPost, "/api/mozia/user-model-ratio/", nil, map[string]any{
-		"user_id":    396,
-		"scope":      "model",
-		"model":      "vendor/video-v1",
-		"ratio":      0.00001,
-		"source":     "scenario_pack:tts",
-		"expires_at": futureUnix,
-	}, UpsertCompatScenarioPackOverride)
+	packUpsert := performJSONRequest(t, http.MethodPost, "/api/mozia/user-price-overrides/", nil, map[string]any{
+		"user_id":           396,
+		"model_name":        "vendor/video-v1",
+		"official_discount": 0.00001,
+		"source":            "scenario_pack:tts",
+		"expires_at":        futureUnix,
+	}, UpsertMoziaUserPriceOverride)
 	require.Contains(t, packUpsert.Body.String(), `"success":true`)
 	assert.InDelta(t, 0.00001, model.ResolveMoziaCustomerPricing(396, "vendor/video-v1", "vendor/video-v1").OfficialFactor, 1e-12)
 
@@ -212,10 +228,10 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPackCompatAlias(t *testing.T) {
 	delPack := performJSONRequest(
 		t,
 		http.MethodDelete,
-		"/api/mozia/user-model-ratio/396?scope=model&model="+url.QueryEscape("vendor/video-v1")+"&source="+url.QueryEscape("scenario_pack:tts"),
+		"/api/mozia/user-price-overrides/396?model_name="+url.QueryEscape("vendor/video-v1")+"&source="+url.QueryEscape("scenario_pack:tts"),
 		gin.Params{{Key: "user_id", Value: "396"}},
 		nil,
-		DeleteCompatScenarioPackOverride,
+		DeleteMoziaUserPriceOverride,
 	)
 	require.Contains(t, delPack.Body.String(), `"success":true`)
 

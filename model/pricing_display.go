@@ -42,6 +42,43 @@ type PricingOfficialDiscount struct {
 	BaseMax  string `json:"base_max"`
 }
 
+func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved MoziaResolvedCustomerPricing) float64 {
+	factor := resolved.OfficialFactor * platformExprBaseUnitScale(*pricing)
+	if resolved.Mode == MoziaPriceBookItemModeCustomExpr && resolved.CustomExpr != "" {
+		factor, _ = billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
+		if factor <= 0 {
+			factor = 1
+		}
+		pricing.BillingMode = billing_setting.BillingModeTieredExpr
+		pricing.BillingExpr = resolved.CustomExpr
+		pricing.BillingPluginVariants = nil
+		if resolved.HasOverride && resolved.OverrideDiscount > 0 {
+			base, scale, err := ActivePriceBookBaseline(pricing.ModelName, false, nil)
+			if err == nil && base != "" {
+				offerFactor := scale * resolved.OverrideDiscount
+				contract := extractExprPricingItems(resolved.CustomExpr, factor, pricing.BillingUsageSchema)
+				offer := extractExprPricingItems(base, offerFactor, pricing.BillingUsageSchema)
+				if len(contract) == 1 && len(offer) == 1 && contract[0].Key == offer[0].Key &&
+					(contract[0].Key == "task:request" || contract[0].Key == "task:image") &&
+					contract[0].OurAmountUSD != nil && offer[0].OurAmountUSD != nil {
+					if *offer[0].OurAmountUSD < *contract[0].OurAmountUSD {
+						pricing.BillingExpr, factor = base, offerFactor
+					}
+				} else {
+					pricing.CompareWholeRequest = true
+				}
+			}
+		}
+	}
+	if factor != 1 && len(groups) > 0 {
+		pricing.GroupRatio = make(map[string]float64, len(groups))
+		for group, ratio := range groups {
+			pricing.GroupRatio[group] = ratio * factor
+		}
+	}
+	return factor
+}
+
 func platformExprBaseUnitScale(pricing Pricing) float64 {
 	if pricing.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(pricing.BillingExpr) != "" {
 		return billing_setting.GetExprBaseUnitScaleForModel(pricing.ModelName, pricing.BillingExpr)

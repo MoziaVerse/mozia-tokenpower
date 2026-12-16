@@ -193,17 +193,8 @@ func SmokeTestAnyBillingExpr(model string, exprStr string) error {
 		return fmt.Errorf("task usage expressions cannot read chat request quantities such as token counts or image_count")
 	}
 
-	if schema := lookupModelUsageSchema(model); len(schema) > 0 {
-		allDeclared := true
-		for key := range usedUsageKeys {
-			if _, ok := schema[key]; !ok {
-				allDeclared = false
-				break
-			}
-		}
-		if allDeclared {
-			return SmokeTestTaskExpr(exprStr, schema)
-		}
+	if known, err := validateModelTaskSchemas(model, exprStr); known {
+		return err
 	}
 
 	vectors := syntheticTaskUsageSmokeVectors(exprStr, usedUsageKeys)
@@ -222,25 +213,28 @@ func SmokeTestAnyBillingExpr(model string, exprStr string) error {
 	return nil
 }
 
-func lookupModelUsageSchema(model string) map[string]jsplugin.UsageFieldSchema {
+func validateModelTaskSchemas(model, expression string) (bool, error) {
 	model = strings.TrimSpace(model)
-	if model == "" {
-		return nil
-	}
 	generation := jsplugin.DefaultRegistry.Generation()
-	if generation == nil {
-		return nil
+	if model == "" || generation == nil {
+		return false, nil
 	}
 	target := model
 	if canonical, ok := generation.CanonicalModel(model); ok {
 		target = canonical
 	}
-	plugins := generation.PluginsByModel(target)
-	if len(plugins) == 0 {
-		return nil
+	known := false
+	for _, plugin := range generation.PluginsByModel(target) {
+		schema, _ := plugin.Meta.UsageForModels(model, target)
+		if len(schema) == 0 {
+			continue
+		}
+		known = true
+		if err := SmokeTestTaskExpr(expression, schema); err != nil {
+			return true, fmt.Errorf("plugin %s: %w", plugin.Meta.Key, err)
+		}
 	}
-	schema, _ := plugins[0].Meta.UsageForModel(target)
-	return schema
+	return known, nil
 }
 
 func syntheticTaskUsageSmokeVectors(exprStr string, usedUsageKeys map[string]bool) []map[string]any {

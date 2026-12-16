@@ -88,6 +88,15 @@ afterEach(() => {
 })
 
 describe('model cards', () => {
+  it('labels competing quotes as a whole-request comparison', () => {
+    const model = pricingModel({
+      compare_whole_request: true,
+      billing_mode: 'tiered_expr',
+      billing_expr: 'tier("contract", p * 2 + c * 8)',
+    })
+    render(<ModelCard model={model} onClick={vi.fn()} />)
+    expect(screen.getByText('Lower total per request')).toBeInTheDocument()
+  })
   it('shows separate generic and image cache prices including a free image cache', () => {
     render(
       <CachedPriceCell

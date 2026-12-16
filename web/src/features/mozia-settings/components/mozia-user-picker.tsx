@@ -41,17 +41,9 @@ export function MoziaUserPicker(props: MoziaUserPickerProps) {
   const { t } = useTranslation()
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
-  const [selectedLabel, setSelectedLabel] = useState<string>(
-    props.initialUsername ?? ''
-  )
-  const [isEditingSelection, setIsEditingSelection] = useState(
-    props.userId <= 0
-  )
-
-  useEffect(() => {
-    setSelectedLabel(props.initialUsername ?? '')
-    setIsEditingSelection(props.userId <= 0)
-  }, [props.initialUsername, props.userId])
+  const [selection, setSelection] = useState<{ id: number; label: string }>()
+  const selectedLabel =
+    selection?.id === props.userId ? selection.label : props.initialUsername
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -63,7 +55,7 @@ export function MoziaUserPicker(props: MoziaUserPickerProps) {
   const searchQuery = useQuery({
     queryKey: ['mozia', 'user-search', debouncedQuery],
     queryFn: () => searchMoziaUsers(debouncedQuery),
-    enabled: !props.disabled && isEditingSelection && debouncedQuery.length > 0,
+    enabled: !props.disabled && props.userId <= 0 && debouncedQuery.length > 0,
     staleTime: 30_000,
   })
 
@@ -71,33 +63,34 @@ export function MoziaUserPicker(props: MoziaUserPickerProps) {
   const parsedNumericId = /^\d+$/.test(trimmedQuery)
     ? Number.parseInt(trimmedQuery, 10)
     : 0
-  const results = searchQuery.data ?? []
+  const results =
+    debouncedQuery === trimmedQuery && !searchQuery.isError
+      ? (searchQuery.data ?? [])
+      : []
 
   const selectUser = (item: MoziaUserSearchItem) => {
     const display =
       item.display_name && item.display_name !== item.username
         ? `${item.username} (${item.display_name})`
         : item.username
-    setSelectedLabel(display)
+    setSelection({ id: item.id, label: display })
     setQuery('')
-    setIsEditingSelection(false)
     props.onChange(item.id, item.username)
   }
 
   const applyNumericId = (id: number) => {
-    if (id <= 0) return
+    if (!Number.isSafeInteger(id) || id <= 0) return
     const matched = results.find((item) => item.id === id)
     if (matched) {
       selectUser(matched)
       return
     }
-    setSelectedLabel('')
+    setSelection(undefined)
     setQuery('')
-    setIsEditingSelection(false)
     props.onChange(id)
   }
 
-  if (props.userId > 0 && !isEditingSelection) {
+  if (props.userId > 0) {
     return (
       <div className='bg-muted/30 flex items-center justify-between gap-2 rounded-md border px-3 py-2'>
         <div className='flex min-w-0 items-center gap-2'>
@@ -115,8 +108,9 @@ export function MoziaUserPicker(props: MoziaUserPickerProps) {
             variant='ghost'
             size='xs'
             onClick={() => {
-              setIsEditingSelection(true)
+              setSelection(undefined)
               setQuery(String(props.userId))
+              props.onChange(0)
             }}
           >
             <X className='mr-1 size-3.5' />
@@ -143,16 +137,7 @@ export function MoziaUserPicker(props: MoziaUserPickerProps) {
           placeholder={t(
             'Search username, display name, or enter numeric User ID...'
           )}
-          onChange={(event) => {
-            const next = event.target.value
-            setQuery(next)
-            const asId = /^\d+$/.test(next.trim())
-              ? Number.parseInt(next.trim(), 10)
-              : 0
-            if (asId > 0) {
-              props.onChange(asId)
-            }
-          }}
+          onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
             if (
               event.key === 'Enter' &&
@@ -206,7 +191,8 @@ export function MoziaUserPicker(props: MoziaUserPickerProps) {
             </button>
           ))}
 
-          {parsedNumericId > 0 &&
+          {Number.isSafeInteger(parsedNumericId) &&
+          parsedNumericId > 0 &&
           !results.some((item) => item.id === parsedNumericId) ? (
             <button
               type='button'
@@ -222,7 +208,14 @@ export function MoziaUserPicker(props: MoziaUserPickerProps) {
             </button>
           ) : null}
 
-          {!searchQuery.isFetching &&
+          {searchQuery.isError && debouncedQuery === trimmedQuery ? (
+            <p role='alert' className='text-destructive px-2.5 py-2 text-xs'>
+              {t('Failed to load users')}
+            </p>
+          ) : null}
+          {searchQuery.isSuccess &&
+          debouncedQuery === trimmedQuery &&
+          !searchQuery.isFetching &&
           results.length === 0 &&
           parsedNumericId <= 0 ? (
             <p className='text-muted-foreground px-2.5 py-2 text-xs'>

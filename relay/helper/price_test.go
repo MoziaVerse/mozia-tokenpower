@@ -20,10 +20,48 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPriceBookComparesOnlyEnabledLegacyPrices(t *testing.T) {
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	prices, ratios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(ratios))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"by-request":0.02,"free-request":0}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"by-token":2}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"by-request":"ratio","by-token":"ratio"}`,
+		"billing_setting.billing_expr": `{"by-request":"tier(\"disabled\", fixed(0))"}`,
+	}))
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	for _, scenario := range []struct {
+		name string
+		want int
+	}{{"by-request", 5000}, {"free-request", 0}, {"by-token", 1000}, {"no-baseline", 8000}} {
+		t.Run(scenario.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{OriginModelName: scenario.name, BillingRequestInput: &billingexpr.RequestInput{}}
+			price, err := modelPriceHelperCustomExpr(ctx, info, scenario.name, 1000, hosttypes.GroupRatioInfo{BaseGroupRatio: 1, GroupRatio: 1}, model.MoziaResolvedCustomerPricing{CustomExpr: `tier("contract", fixed(0.016))`, HasOverride: true, OverrideDiscount: 0.5}, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			if scenario.name != "by-token" {
+				assert.Equal(t, scenario.want, price.QuotaToPreConsume)
+			}
+			ok, charge, _ := service.TryTieredSettle(info, billingexpr.TokenParams{P: 1000, Len: 1000})
+			require.True(t, ok)
+			assert.Equal(t, scenario.want, charge)
+		})
+	}
+}
 
 func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	gin.SetMode(gin.TestMode)

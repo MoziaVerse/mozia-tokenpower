@@ -798,6 +798,21 @@ func DeleteMoziaPriceBookItem(priceBookId int64, modelName string) (bool, error)
 	return deleted, nil
 }
 
+type MoziaBindingOption struct {
+	Id        int64  `json:"id"`
+	Name      string `json:"name"`
+	Code      string `json:"code"`
+	IsDefault bool   `json:"is_default"`
+}
+
+func ListMoziaBindingOptions() ([]MoziaBindingOption, error) {
+	var options []MoziaBindingOption
+	err := DB.Model(&MoziaPriceBook{}).Select("id", "code", "name", "is_default").
+		Where("enabled = ? AND kind = ? AND reseller_id = ?", true, MoziaPriceBookKindPlatformDirect, 0).
+		Order("is_default DESC").Order("id ASC").Find(&options).Error
+	return options, err
+}
+
 func ListMoziaUserPriceBookBindings() ([]MoziaUserPriceBookBindingView, error) {
 	var bindings []MoziaUserPriceBookBinding
 	if err := DB.Order("user_id ASC").Find(&bindings).Error; err != nil {

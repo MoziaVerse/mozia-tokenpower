@@ -25,6 +25,7 @@ type PricingPluginVariant struct {
 }
 
 type Pricing struct {
+	CompareWholeRequest    bool                                 `json:"compare_whole_request,omitempty"`
 	GroupRatio             map[string]float64                   `json:"group_ratio,omitempty"`
 	BillingPluginVariants  []PricingPluginVariant               `json:"billing_plugin_variants,omitempty"`
 	ModelName              string                               `json:"model_name"`

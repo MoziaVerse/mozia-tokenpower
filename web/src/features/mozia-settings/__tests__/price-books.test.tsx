@@ -26,10 +26,76 @@ import { api } from '@/lib/http-client'
 import { createAppQueryClient } from '@/lib/query-client'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { getMoziaPublicModelCatalog, searchMoziaUsers } from '../api'
+import { MoziaUserPicker } from '../components/mozia-user-picker'
 import { MoziaPriceBooksPage } from '../price-books-section'
 import type { MoziaPriceBook } from '../types'
 
 const originalAdapter = api.defaults.adapter
+
+it('allows user pricing managers to bind a book without reading its rates', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 9,
+    username: 'binder',
+    role: 10,
+    permissions: {
+      admin_permissions: { user_ratio: { read: true, write: true } },
+    },
+  })
+  const paths: string[] = []
+  api.defaults.adapter = (config) => {
+    paths.push(config.url ?? '')
+    const options =
+      config.url === '/api/mozia/price-books/bindings' &&
+      config.params?.view === 'options'
+    return jsonResponse(config, {
+      success: true,
+      data: options
+        ? [{ id: 2, code: 'ka', name: 'KA', is_default: false }]
+        : [],
+    })
+  }
+  client = createAppQueryClient()
+  render(
+    <QueryClientProvider client={client}>
+      <MoziaPriceBooksPage />
+    </QueryClientProvider>
+  )
+  const actions = await screen.findAllByRole('button', {
+    name: 'Bind User to Price Book',
+  })
+  const [bind] = actions
+  if (!bind) throw new Error('Missing binding action')
+  await userEvent.setup().click(bind)
+  expect(await screen.findByRole('dialog')).toBeInTheDocument()
+  expect(paths).not.toContain('/api/mozia/price-books/')
+  expect(paths).not.toContain('/api/mozia/model-pricing/')
+})
+
+it('commits a numeric user ID only when the operator confirms it', async () => {
+  const user = userEvent.setup()
+  const onChange = vi.fn()
+  api.defaults.adapter = (config) =>
+    jsonResponse(config, { success: true, data: { items: [] } })
+  client = createAppQueryClient()
+  render(
+    <QueryClientProvider client={client}>
+      <MoziaUserPicker userId={0} onChange={onChange} />
+    </QueryClientProvider>
+  )
+  const input = screen.getByRole('textbox')
+  await user.type(input, '396')
+  expect(onChange).not.toHaveBeenCalled()
+  await user.keyboard('{Enter}')
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(396)
+})
+
+it('keeps denied searches distinct from empty catalogs and users', async () => {
+  api.defaults.adapter = (config) =>
+    jsonResponse(config, { success: false, message: 'Search denied' })
+  await expect(searchMoziaUsers('abc')).rejects.toThrow('Search denied')
+  await expect(getMoziaPublicModelCatalog()).rejects.toThrow('Search denied')
+})
 let client: QueryClient | undefined
 
 function jsonResponse(

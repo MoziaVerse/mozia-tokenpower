@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { PricingData, PricingModel } from '@/features/pricing/types'
 import { api } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
   ApiEnvelope,
@@ -125,6 +126,13 @@ export async function deleteMoziaPriceBookItem(
     }
   )
   return unwrapResponse(response.data)
+}
+
+export async function getMoziaBindingOptions() {
+  const response = await api.get<
+    ApiEnvelope<Pick<MoziaPriceBook, 'id' | 'name' | 'code' | 'is_default'>[]>
+  >(`${PRICE_BOOKS_ENDPOINT}/bindings`, { params: { view: 'options' } })
+  return requireServerSuccess(response.data).data
 }
 
 export async function getMoziaUserPriceBookBindings(): Promise<
@@ -267,15 +275,11 @@ export async function previewMoziaBillingExpression(payload: {
 }
 
 export async function getMoziaPublicModelCatalog(): Promise<PricingModel[]> {
-  try {
-    const response = await api.get<PricingData>('/api/pricing', {
-      skipBusinessError: true,
-      skipErrorHandler: true,
-    })
-    return response.data?.data ?? []
-  } catch {
-    return []
-  }
+  const response = await api.get<PricingData>('/api/pricing', {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return requireServerSuccess(response.data).data ?? []
 }
 
 export async function searchMoziaUsers(
@@ -283,21 +287,12 @@ export async function searchMoziaUsers(
 ): Promise<MoziaUserSearchItem[]> {
   const trimmed = keyword.trim()
   if (!trimmed) return []
-  try {
-    const response = await api.get<
-      ApiEnvelope<{ items?: MoziaUserSearchItem[] }>
-    >('/api/user/search', {
-      params: {
-        keyword: trimmed,
-        p: 1,
-        page_size: 20,
-      },
-      skipBusinessError: true,
-      skipErrorHandler: true,
-    })
-    if (!response.data?.success) return []
-    return response.data.data?.items ?? []
-  } catch {
-    return []
-  }
+  const response = await api.get<
+    ApiEnvelope<{ items?: MoziaUserSearchItem[] }>
+  >('/api/user/search', {
+    params: { keyword: trimmed, p: 1, page_size: 20 },
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return requireServerSuccess(response.data).data?.items ?? []
 }

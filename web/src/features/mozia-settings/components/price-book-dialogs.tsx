@@ -56,6 +56,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { toIntlLocale } from '@/i18n/languages'
+import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 
 import { previewMoziaBillingExpression } from '../api'
 import {
@@ -65,7 +66,6 @@ import {
   createPriceBookSchema,
   createUserPriceBookBindingSchema,
   createUserPriceOverrideSchema,
-  formatOfficialDiscountPercentage,
   type PriceBookFormValues,
   type PriceBookItemFormValues,
   type UserPriceBookBindingFormValues,
@@ -293,7 +293,6 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
   useEffect(() => {
     if (props.open) {
       form.reset(props.defaultValues)
-      setDebouncedExpr(props.defaultValues.custom_expr.trim())
     }
   }, [form, props.defaultValues, props.open])
 
@@ -324,15 +323,22 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
         currency: watchedCurrency,
         compare_target: officialEntry ? 'official' : '',
       }),
-    enabled: props.open && mode === 'custom_expr' && debouncedExpr.length > 0,
+    enabled:
+      props.open &&
+      mode === 'custom_expr' &&
+      debouncedExpr.length > 0 &&
+      debouncedExpr === watchedExpr?.trim(),
     staleTime: 15_000,
   })
 
-  const formatUsdAmount = (amount?: number) => {
+  const formatPreviewAmount = (amount?: number) => {
     if (amount == null || !Number.isFinite(amount)) return '—'
-    return `$${new Intl.NumberFormat(locale, {
-      maximumFractionDigits: 6,
-    }).format(amount)}`
+    return formatBillingCurrencyFromUSD(amount, {
+      locale,
+      digitsLarge: 6,
+      digitsSmall: 6,
+      abbreviate: false,
+    })
   }
 
   const renderExprPreviewBody = () => {
@@ -378,7 +384,7 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                   {item.item}
                 </span>
                 <span className='ml-2 shrink-0 font-mono'>
-                  {formatUsdAmount(item.our_amount_usd)} / {item.unit}
+                  {formatPreviewAmount(item.our_amount_usd)} / {item.unit}
                 </span>
               </div>
             ))}
@@ -599,7 +605,7 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                     )}
                   />
 
-                  {debouncedExpr ? (
+                  {debouncedExpr && debouncedExpr === watchedExpr?.trim() ? (
                     <div className='bg-muted/30 rounded-lg border p-3 text-xs'>
                       <div className='mb-1.5 flex items-center justify-between gap-2'>
                         <span className='font-medium'>
@@ -659,7 +665,7 @@ type UserBindingDialogProps = {
   editing?: boolean
   initialUsername?: string
   pending: boolean
-  books: MoziaPriceBook[]
+  books: Pick<MoziaPriceBook, 'id' | 'name' | 'code'>[]
   defaultValues: UserPriceBookBindingFormValues
   onOpenChange: (open: boolean) => void
   onSubmit: (values: UserPriceBookBindingFormValues) => Promise<void>
@@ -737,10 +743,7 @@ export function UserPriceBookBindingDialog(props: UserBindingDialogProps) {
                           <SelectGroup>
                             {props.books.map((book) => (
                               <SelectItem key={book.id} value={String(book.id)}>
-                                {book.name} ({book.code}) —{' '}
-                                {formatOfficialDiscountPercentage(
-                                  book.default_official_discount
-                                )}
+                                {book.name} ({book.code})
                               </SelectItem>
                             ))}
                           </SelectGroup>

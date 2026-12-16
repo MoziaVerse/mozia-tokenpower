@@ -78,6 +78,7 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	if info != nil {
 		info.OverrideBillingSnapshot = nil
+		info.OverrideBillingDiscount = 0
 		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
 			info.BillingModelName = matched
 		}
@@ -88,7 +89,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	groupRatioInfo := HandleGroupRatio(c, info)
 	resolvedCustomer := model.ResolveMoziaCustomerPricing(info.UserId, billingModelName, info.OriginModelName)
 	if resolvedCustomer.Mode == model.MoziaPriceBookItemModeCustomExpr && strings.TrimSpace(resolvedCustomer.CustomExpr) != "" {
-		return modelPriceHelperCustomExpr(c, info, billingModelName, promptTokens, groupRatioInfo, resolvedCustomer)
+		return modelPriceHelperCustomExpr(c, info, billingModelName, promptTokens, groupRatioInfo, resolvedCustomer, meta)
 	}
 
 	// Check if this model uses tiered_expr billing (including OfficialPricing single-track models)
@@ -375,6 +376,7 @@ func modelPriceHelperCustomExpr(
 	promptTokens int,
 	groupRatioInfo hosttypes.GroupRatioInfo,
 	resolved model.MoziaResolvedCustomerPricing,
+	meta *types.TokenCountMeta,
 ) (hosttypes.PriceData, error) {
 	customScale, ok := billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
 	if !ok || customScale <= 0 {
@@ -384,11 +386,14 @@ func modelPriceHelperCustomExpr(
 	if err != nil || !resolved.HasOverride || resolved.OverrideDiscount <= 0 {
 		return priceData, err
 	}
-	baseExpr, hasBaseExpr := billing_setting.GetBillingExpr(billingModelName)
-	if !hasBaseExpr {
+	_, image := info.Request.(*dto.ImageRequest)
+	baseExpr, baseScale, err := model.ActivePriceBookBaseline(billingModelName, image, meta)
+	if err != nil {
+		return hosttypes.PriceData{}, err
+	}
+	if baseExpr == "" {
 		return priceData, nil
 	}
-	baseScale := billing_setting.GetExprBaseUnitScaleForModel(billingModelName, baseExpr)
 	overrideGroupInfo := groupRatioInfo
 	overrideGroupInfo.UserModelRatio = resolved.OverrideDiscount
 	overrideGroupInfo.GroupRatio = groupRatioInfo.BaseGroupRatio * resolved.OverrideDiscount
@@ -396,13 +401,14 @@ func modelPriceHelperCustomExpr(
 	overridePrice, overrideErr := evaluateTieredModelPrice(c, info, billingModelName, baseExpr, baseScale, promptTokens, overrideGroupInfo, false)
 	overrideSnap := info.TieredBillingSnapshot
 	info.TieredBillingSnapshot = primarySnap
-	if overrideErr == nil && overrideSnap != nil {
-		info.OverrideBillingSnapshot = overrideSnap
-		info.OverrideBillingDiscount = resolved.OverrideDiscount
-		if overridePrice.QuotaToPreConsume < priceData.QuotaToPreConsume {
-			priceData.QuotaToPreConsume = overridePrice.QuotaToPreConsume
-			priceData.FreeModel = overridePrice.FreeModel
-		}
+	if overrideErr != nil {
+		return hosttypes.PriceData{}, overrideErr
+	}
+	info.OverrideBillingSnapshot = overrideSnap
+	info.OverrideBillingDiscount = resolved.OverrideDiscount
+	if overridePrice.QuotaToPreConsume < priceData.QuotaToPreConsume {
+		priceData.QuotaToPreConsume = overridePrice.QuotaToPreConsume
+		priceData.FreeModel = overridePrice.FreeModel
 	}
 	info.PriceData = priceData
 	return priceData, nil

@@ -220,6 +220,21 @@ func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {
 	assert.Zero(t, cachedToken.UsedQuota)
 }
 
+func TestSettledTokenQuotaIsVisibleToNextRequest(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	token := createReserveTestToken(t, 3000)
+	_, err := GetTokenByKey(token.Key, true)
+	require.NoError(t, err)
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 1000))
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 2000))
+	current, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Zero(t, current.RemainQuota)
+	assert.Equal(t, 3000, current.UsedQuota)
+}
+
 func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)

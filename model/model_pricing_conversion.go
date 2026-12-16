@@ -2,14 +2,17 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -42,6 +45,66 @@ func legacyInputPricePerMillion(ratio float64) (decimal.Decimal, error) {
 		return decimal.Zero, errors.New("input ratio must be finite and non-negative")
 	}
 	return decimal.NewFromFloat(ratio).Mul(decimal.NewFromInt(1_000_000)).Div(decimal.NewFromFloat(common.QuotaPerUnit)), nil
+}
+
+func ActivePriceBookBaseline(name string, image bool, meta *relaytypes.TokenCountMeta) (string, float64, error) {
+	if billing_setting.GetBillingMode(name) == billing_setting.BillingModeTieredExpr {
+		expression, ok := billing_setting.GetBillingExpr(name)
+		if !ok || strings.TrimSpace(expression) == "" {
+			return "", 0, fmt.Errorf("missing billing expression for %s", name)
+		}
+		return expression, billing_setting.GetExprBaseUnitScaleForModel(name, expression), nil
+	}
+	if price, ok := ratio_setting.GetModelPrice(name, false); ok {
+		if meta != nil {
+			var factors types.PriceData
+			for key, ratio := range meta.BillingRatios {
+				if !image || key != "n" {
+					factors.AddOtherRatio(key, ratio)
+				}
+			}
+			if meta.ImagePriceRatio != 0 {
+				price *= meta.ImagePriceRatio
+			}
+			price = factors.ApplyOtherRatiosToFloat(price)
+		}
+		expression := `tier("request", fixed(` + strconv.FormatFloat(price, 'f', -1, 64) + `))`
+		if image {
+			expression += " * image_count"
+		}
+		return expression, 1, nil
+	}
+	if !ratio_setting.HasConfiguredModelRatio(name) {
+		return "", 0, nil
+	}
+	ratio, _, _ := ratio_setting.GetModelRatio(name)
+	base, err := legacyInputPricePerMillion(ratio)
+	if err != nil {
+		return "", 0, err
+	}
+	read, _ := ratio_setting.GetCacheRatio(name)
+	write, _ := ratio_setting.GetCreateCacheRatio(name)
+	imageRatio, _ := ratio_setting.GetImageRatio(name)
+	var expression strings.Builder
+	expression.WriteString(`tier("base", p * ` + base.String())
+	for _, dimension := range []struct {
+		key   string
+		ratio float64
+	}{
+		{"c", ratio_setting.GetCompletionRatio(name)}, {"cr", read}, {"cc", write},
+		{"cc1h", write * types.ClaudeCacheCreation1hMultiplier}, {"cc12h", write * types.OpenAICacheCreation12hMultiplier},
+		{"img", imageRatio},
+	} {
+		expression.WriteString(" + " + dimension.key + " * " + base.Mul(decimal.NewFromFloat(dimension.ratio)).String())
+	}
+	if audio := operation_setting.GetGeminiInputAudioPricePerMillionTokens(name); audio > 0 {
+		expression.WriteString(" + ai * " + decimal.NewFromFloat(audio).String())
+	} else if ratio_setting.ContainsAudioRatio(name) || ratio_setting.ContainsAudioCompletionRatio(name) {
+		input := base.Mul(decimal.NewFromFloat(ratio_setting.GetAudioRatio(name)))
+		output := input.Mul(decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(name)))
+		expression.WriteString(" + ai * " + input.String() + " + ao * " + output.String())
+	}
+	return expression.String() + ")", 1, nil
 }
 
 type LegacyPricingRule struct {

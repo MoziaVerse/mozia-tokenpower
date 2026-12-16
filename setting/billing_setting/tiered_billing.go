@@ -18,27 +18,37 @@ import (
 )
 
 const (
-	BillingModeRatio        = "ratio"
-	BillingModeTieredExpr   = "tiered_expr"
-	BillingModeField        = "billing_mode"
-	BillingExprField        = "billing_expr"
-	PluginBillingExprOption = "billing_setting.plugin_billing_expr"
-	maxTaskExprSmokeTests   = 64
+	BillingModeRatio         = "ratio"
+	BillingModeTieredExpr    = "tiered_expr"
+	BillingModeField         = "billing_mode"
+	BillingExprField         = "billing_expr"
+	BillingModeOptionKey     = "billing_setting.billing_mode"
+	BillingExprOptionKey     = "billing_setting.billing_expr"
+	PluginBillingExprOption  = "billing_setting.plugin_billing_expr"
+	OfficialPricingField     = "official_pricing"
+	OfficialPricingOptionKey = "billing_setting.official_pricing"
+	OfficialUSDRateField     = "official_usd_rate"
+	OfficialUSDRateOptionKey = "billing_setting.official_usd_rate"
+	maxTaskExprSmokeTests    = 64
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
 // DB keys: billing_setting.billing_mode, billing_setting.billing_expr,
-// billing_setting.plugin_billing_expr
+// billing_setting.plugin_billing_expr, billing_setting.official_pricing,
+// billing_setting.official_usd_rate.
 type BillingSetting struct {
-	BillingMode       map[string]string `json:"billing_mode"`
-	BillingExpr       map[string]string `json:"billing_expr"`
-	PluginBillingExpr map[string]string `json:"plugin_billing_expr"`
+	BillingMode       map[string]string          `json:"billing_mode"`
+	BillingExpr       map[string]string          `json:"billing_expr"`
+	PluginBillingExpr map[string]string          `json:"plugin_billing_expr"`
+	OfficialPricing   map[string]OfficialPricing `json:"official_pricing"`
+	OfficialUSDRate   float64                    `json:"official_usd_rate"`
 }
 
 var billingSetting = BillingSetting{
 	BillingMode:       make(map[string]string),
 	BillingExpr:       make(map[string]string),
 	PluginBillingExpr: make(map[string]string),
+	OfficialPricing:   make(map[string]OfficialPricing),
 }
 
 func init() {
@@ -50,6 +60,9 @@ func init() {
 // ---------------------------------------------------------------------------
 
 func GetBillingMode(model string) string {
+	if official, ok := billingSetting.OfficialPricing[model]; ok && strings.TrimSpace(official.BillingExpr) != "" {
+		return BillingModeTieredExpr
+	}
 	if mode, ok := billingSetting.BillingMode[model]; ok {
 		return mode
 	}
@@ -68,6 +81,11 @@ func GetBillingMode(model string) string {
 }
 
 func GetBillingExpr(model string) (string, bool) {
+	if official, ok := billingSetting.OfficialPricing[model]; ok {
+		if expr := strings.TrimSpace(official.BillingExpr); expr != "" {
+			return expr, true
+		}
+	}
 	if expr, ok := billingSetting.BillingExpr[model]; ok {
 		return expr, true
 	}
@@ -106,29 +124,38 @@ func GetPluginBillingExpr(pluginKey, model string) (string, bool) {
 
 // ResolveTaskBillingExpr selects the executing plugin's override before the
 // model expression, retaining the model alias fallback and explicit modes.
+// overridden reports that the expression is the plugin's own price.
 func ResolveTaskBillingExpr(pluginKey, model, mappedModel string) (string, bool) {
+	expression, _, ok := ResolveTaskBillingExprWithSource(pluginKey, model, mappedModel)
+	return expression, ok
+}
+
+func ResolveTaskBillingExprWithSource(pluginKey, model, mappedModel string) (expression string, overridden, ok bool) {
 	if pluginKey != "" {
-		if expr, ok := GetPluginBillingExpr(pluginKey, model); ok {
-			return expr, true
+		if expr, found := GetPluginBillingExpr(pluginKey, model); found {
+			return expr, true, true
 		}
 		if mappedModel != "" && mappedModel != model {
-			if expr, ok := GetPluginBillingExpr(pluginKey, mappedModel); ok {
-				return expr, true
+			if expr, found := GetPluginBillingExpr(pluginKey, mappedModel); found {
+				return expr, true, true
 			}
 		}
 	}
 	if GetBillingMode(model) == BillingModeTieredExpr {
-		return GetBillingExpr(model)
+		expression, ok = GetBillingExpr(model)
+		return expression, false, ok
 	}
 	if mappedModel != "" && mappedModel != model && GetBillingMode(mappedModel) == BillingModeTieredExpr {
-		expression, ok := GetBillingExpr(mappedModel)
-		return expression, ok && strings.TrimSpace(expression) != ""
+		expression, ok = GetBillingExpr(mappedModel)
+		return expression, false, ok && strings.TrimSpace(expression) != ""
 	}
-	return "", false
+	return "", false, false
 }
 
 // TaskExprCompatible checks the schema contract even for usage references in
-// branches that the current request would not evaluate.
+// branches that the current request would not evaluate. Chat request
+// quantities never price a task: tasks have none, so token counts would read 0
+// and image_count 1.
 func TaskExprCompatible(expression string, schema map[string]jsplugin.UsageFieldSchema) bool {
 	if strings.TrimSpace(expression) == "" {
 		return false
@@ -141,7 +168,18 @@ func TaskExprCompatible(expression string, schema map[string]jsplugin.UsageField
 			return false
 		}
 	}
-	return !billingexpr.UsesFixedPricing(expression)
+	return !billingexpr.UsesFixedPricing(expression) && !billingexpr.UsesChatQuantities(expression)
+}
+
+// TaskPriceExpr reports whether expression can be a plugin's task price. An
+// expression reading chat request quantities cannot. A plugin's own price
+// always is one; a model-level expression without u() is the chat price of a
+// model the plugin also relays, so that plugin's tasks need their own price.
+func TaskPriceExpr(expression string, overridden, relaysModel bool) bool {
+	if billingexpr.UsesChatQuantities(expression) {
+		return false
+	}
+	return overridden || !relaysModel || billingexpr.UsedVars(expression)["u"]
 }
 
 func GetBuiltinBillingExprCopy() map[string]string {
@@ -150,6 +188,11 @@ func GetBuiltinBillingExprCopy() map[string]string {
 
 func GetBillingModeCopy() map[string]string {
 	modes := lo.Assign(billingSetting.BillingMode)
+	for model, official := range billingSetting.OfficialPricing {
+		if strings.TrimSpace(official.BillingExpr) != "" {
+			modes[model] = BillingModeTieredExpr
+		}
+	}
 	for model := range builtinBillingExpr {
 		if _, configured := modes[model]; !configured && GetBillingMode(model) == BillingModeTieredExpr {
 			modes[model] = BillingModeTieredExpr
@@ -160,6 +203,11 @@ func GetBillingModeCopy() map[string]string {
 
 func GetBillingExprCopy() map[string]string {
 	expressions := lo.Assign(billingSetting.BillingExpr)
+	for model, official := range billingSetting.OfficialPricing {
+		if expr := strings.TrimSpace(official.BillingExpr); expr != "" {
+			expressions[model] = expr
+		}
+	}
 	for model := range builtinBillingExpr {
 		if _, configured := expressions[model]; configured {
 			continue
@@ -172,14 +220,49 @@ func GetBillingExprCopy() map[string]string {
 }
 
 func GetPricingSyncData(base map[string]any) map[string]any {
-	extra := make(map[string]any, 2)
+	extra := make(map[string]any, 3)
 	if modes := GetBillingModeCopy(); len(modes) > 0 {
 		extra[BillingModeField] = modes
 	}
 	if exprs := GetBillingExprCopy(); len(exprs) > 0 {
 		extra[BillingExprField] = exprs
 	}
+	if configs := GetOfficialPricingCopy(); len(configs) > 0 {
+		extra[OfficialPricingField] = configs
+	}
 	return lo.Assign(base, extra)
+}
+
+func ValidateBillingModeJSONString(raw string) error {
+	modes := make(map[string]string)
+	if err := common.UnmarshalJsonStr(raw, &modes); err != nil {
+		return fmt.Errorf("invalid billing mode JSON: %w", err)
+	}
+	for model, mode := range modes {
+		if strings.TrimSpace(model) == "" {
+			return fmt.Errorf("billing mode model name is required")
+		}
+		if mode != BillingModeRatio && mode != BillingModeTieredExpr {
+			return fmt.Errorf("billing mode for model %q is invalid: %q", model, mode)
+		}
+	}
+	return nil
+}
+
+func ValidateBillingExprJSONString(raw string) error {
+	expressions := make(map[string]string)
+	if err := common.UnmarshalJsonStr(raw, &expressions); err != nil {
+		return fmt.Errorf("invalid billing expression JSON: %w", err)
+	}
+	for model, expression := range expressions {
+		if strings.TrimSpace(model) == "" {
+			return fmt.Errorf("billing expression model name is required")
+		}
+		if err := SmokeTestExpr(expression); err != nil {
+			return fmt.Errorf("billing expression for model %q: %w", model, err)
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -237,6 +320,9 @@ func SmokeTestTaskExpr(exprStr string, schema map[string]jsplugin.UsageFieldSche
 	}
 	if billingexpr.UsesFixedPricing(exprStr) {
 		return fmt.Errorf("fixed pricing is not supported for task usage expressions")
+	}
+	if billingexpr.UsesChatQuantities(exprStr) {
+		return fmt.Errorf("task usage expressions cannot read chat request quantities such as token counts or image_count")
 	}
 	for key := range billingexpr.UsedUsageKeys(exprStr) {
 		if _, declared := schema[key]; !declared {

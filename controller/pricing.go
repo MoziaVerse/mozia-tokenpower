@@ -35,6 +35,16 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 	return filtered
 }
 
+// The filtered slice contains value copies. Never mutate the shared catalog
+// or the group ratios of another model when applying customer prices.
+func applyCustomerPricing(pricing []model.Pricing, groups map[string]float64, userID int) {
+	for i := range pricing {
+		item := &pricing[i]
+		resolved := model.ResolveMoziaCustomerPricing(userID, item.ModelName, item.ModelName)
+		item.ApplyCustomerPricing(groups, resolved)
+	}
+}
+
 func GetPricing(c *gin.Context) {
 	pricing := model.GetPricing()
 	userId, exists := c.Get("id")
@@ -64,6 +74,8 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
+	applyCustomerPricing(pricing, groupRatio, c.GetInt("id"))
+	c.Header("Cache-Control", "private, no-store")
 	c.JSON(200, gin.H{
 		"success":            true,
 		"data":               pricing,

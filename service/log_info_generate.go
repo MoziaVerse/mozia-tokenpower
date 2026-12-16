@@ -335,10 +335,15 @@ func InjectTieredBillingInfo(other *model.LogOther, relayInfo *relaycommon.Relay
 	if relayInfo == nil || other == nil {
 		return
 	}
-	snap := relayInfo.TieredBillingSnapshot
+	snap := settledBillingQuote(relayInfo, result)
 	if snap == nil {
 		return
 	}
+	other.SetPublic("group_ratio", snap.GroupRatio)
+	if snap == relayInfo.OverrideBillingSnapshot {
+		other.SetPublic("user_model_ratio", relayInfo.OverrideBillingDiscount)
+	}
+	other.SetPublic("quota_per_unit", snap.QuotaPerUnit)
 	other.SetPublic("billing_mode", "tiered_expr")
 	other.SetPublic("expr_b64", base64.StdEncoding.EncodeToString([]byte(snap.ExprString)))
 	if result != nil {

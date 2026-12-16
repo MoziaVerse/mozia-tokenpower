@@ -204,7 +204,7 @@ func composeTieredTextQuota(relayInfo *relaycommon.RelayInfo, summary textQuotaS
 	}
 
 	if tieredResult != nil {
-		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+		if snap := settledBillingQuote(relayInfo, tieredResult); snap != nil {
 			quota, clamp := common.QuotaFromDecimalChecked(decimal.NewFromFloat(tieredResult.ActualQuotaBeforeGroup).
 				Mul(decimal.NewFromFloat(snap.GroupRatio)).
 				Add(summary.ToolCallSurchargeQuota))
@@ -417,7 +417,8 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	// Providers normally estimate missing usage before settlement. Preserve the
 	// same prompt estimate when a fixed-price expression reaches us without it;
 	// its conditions must still run and may select a token-priced fallback.
-	if billingUsage == nil && snap != nil && billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
+	alternate := relayInfo.OverrideBillingSnapshot
+	if billingUsage == nil && snap != nil && (billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) || alternate != nil && billingexpr.UsesFixedPricingByHash(alternate.ExprString, alternate.ExprHash)) {
 		billingUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, TotalTokens: summary.TotalTokens}
 	}
 	if billingUsage != nil {
@@ -426,7 +427,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 		}
 		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
-		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
+		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens, tieredOverrideParams(relayInfo, billingUsage, summary.IsClaudeUsageSemantic)...)
 		if tieredOk {
 			tieredBillingApplied = true
 			tieredResult = tieredRes

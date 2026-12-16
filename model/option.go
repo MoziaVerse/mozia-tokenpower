@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
@@ -227,11 +228,21 @@ func SyncOptions(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog(common.LogText("syncing options from database"))
+		if err := LoadMoziaPriceBookCache(); err != nil {
+			common.SysError(common.LogText("failed to refresh price books: %v", err))
+		}
 		loadOptionsFromDatabase()
 	}
 }
 
 func validateOptionValue(key string, value string) error {
+	switch key {
+	case billing_setting.OfficialPricingOptionKey:
+		return billing_setting.ValidateOfficialPricingJSONString(value)
+	case billing_setting.OfficialUSDRateOptionKey:
+		return billing_setting.ValidateOfficialUSDRateString(value)
+	}
+
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}

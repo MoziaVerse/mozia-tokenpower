@@ -314,6 +314,11 @@ func InitResources() error {
 		common.FatalLog(common.LogText("failed to initialize database: %s", err.Error()))
 		return err
 	}
+	if !common.IsMasterNode {
+		if err = model.LoadMoziaPriceBookCache(); err != nil {
+			return err
+		}
+	}
 	if err = authz.Init(model.DB); err != nil {
 		common.FatalLog(common.LogText("failed to initialize authorization: %s", err.Error()))
 		return err

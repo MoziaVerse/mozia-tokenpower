@@ -27,6 +27,8 @@ export const ADMIN_PERMISSION_RESOURCES = {
   AUDIT: 'audit',
   CHANNEL: 'channel',
   TASK_PLUGIN: 'task_plugin',
+  MODEL_PRICING: 'model_pricing',
+  USER_RATIO: 'user_ratio',
 } as const
 
 export const ADMIN_PERMISSION_ACTIONS = {

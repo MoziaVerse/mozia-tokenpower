@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -409,6 +410,52 @@ export function extractUsage(){return {old_units:2};}
 				assert.Nil(t, info.TieredBillingSnapshot)
 				assert.Equal(t, "model_price_error", taskErr.Code)
 			}
+		})
+	}
+}
+
+func TestTaskPriceBookRepricesBothFrozenQuotes(t *testing.T) {
+	const name = "declared-model"
+	for _, scenario := range []struct{ contract, base, initial, winner string }{
+		{`tier("contract", (u("seconds") ?? 1) * 0.2)`, `tier("official", 0.3 + (u("seconds") ?? 1) * 0.2)`, "contract", "official"},
+		{`tier("contract", 0.15 + (u("seconds") ?? 1) * 0.1)`, `tier("official", (u("seconds") ?? 1) * 0.4)`, "official", "contract"},
+	} {
+		t.Run(scenario.winner, func(t *testing.T) {
+			saveBillingConfig(t)
+			previousRate := operation_setting.USDExchangeRate
+			operation_setting.USDExchangeRate = 1
+			t.Cleanup(func() { operation_setting.USDExchangeRate = previousRate })
+			book := &model.MoziaPriceBookCacheEntry{Book: model.MoziaPriceBook{Id: 2, Enabled: true}, ItemsByModel: map[string]model.MoziaPriceBookItem{name: {ModelName: name, Mode: model.MoziaPriceBookItemModeCustomExpr, CustomExpr: scenario.contract, Currency: "CNY"}}}
+			previous := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+				BooksByID: map[int64]*model.MoziaPriceBookCacheEntry{2: book}, UserBindings: map[int]int64{1: 2},
+				UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{1: {name: {{OfficialDiscount: 0.5}}}},
+			})
+			t.Cleanup(func() { model.SetMoziaPriceBookSnapshotForTest(previous) })
+			expressions, err := common.Marshal(map[string]string{name: scenario.base})
+			require.NoError(t, err)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"declared-model":"tiered_expr"}`, "billing_setting.billing_expr": string(expressions)}))
+			ctx, info := newTaskSubmitContext(t, name, "")
+			ctx.Set("group", "default")
+			info.UserId, info.UserGroup, info.UsingGroup, info.OriginModelName = 1, "default", "default", name
+			pinMappingOrderPlugin(t, ctx, billingFallbackPlugin)
+			info.Billing = &imageReservation{limit: 0}
+			_, taskErr := RelayTaskSubmit(ctx, info)
+			require.NotNil(t, taskErr)
+			require.NotNil(t, info.TieredBillingSnapshot, "%+v", taskErr)
+			assert.Equal(t, 100000, info.PriceData.Quota)
+			assert.Equal(t, scenario.initial, info.TieredBillingSnapshot.EstimatedTier)
+			data, err := common.Marshal(model.TaskBillingContext{TieredSnapshot: info.TieredBillingSnapshot})
+			require.NoError(t, err)
+			var restored model.TaskBillingContext
+			require.NoError(t, common.Unmarshal(data, &restored))
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_expr": `{}`}))
+			operation_setting.USDExchangeRate = 7.3
+			result, usage, err := service.EvaluateTaskCompletionUsage(restored.TieredSnapshot, map[string]any{"seconds": float64(4)})
+			require.NoError(t, err)
+			assert.Equal(t, 275000, result.ActualQuotaAfterGroup)
+			settled := service.SettledTaskQuote(result, usage)
+			assert.Equal(t, scenario.winner, settled.EstimatedTier)
+			assert.Equal(t, float64(4), settled.UsageFacts["seconds"])
 		})
 	}
 }

@@ -21,11 +21,12 @@ func PrepareImageBillingForRequest(c *gin.Context, info *relaycommon.RelayInfo, 
 		return types.NewErrorWithStatusCode(fmt.Errorf("image_count must be an integer between 1 and %d", dto.MaxImageN), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 	info.ImageRequestCount = count
+	info.BillingImageCount = nil
 	var quota int
 	var err error
 	if snap := info.TieredBillingSnapshot; snap != nil && snap.BillingMode == "tiered_expr" {
 		// Token-only image expressions must not acquire a quantity multiplier.
-		if snap.EstimatedImageCount == nil {
+		if snap.EstimatedImageCount == nil && (info.OverrideBillingSnapshot == nil || info.OverrideBillingSnapshot.EstimatedImageCount == nil) {
 			return nil
 		}
 		request := billingexpr.RequestInput{}
@@ -33,26 +34,35 @@ func PrepareImageBillingForRequest(c *gin.Context, info *relaycommon.RelayInfo, 
 			request = *info.BillingRequestInput
 		}
 		request.ImageCount = &count
-		cost, trace, runErr := billingexpr.RunExprByHashWithRequest(snap.ExprString, snap.ExprHash, billingexpr.TokenParams{
-			P: float64(snap.EstimatedPromptTokens), C: float64(snap.EstimatedCompletionTokens), Len: float64(snap.EstimatedPromptTokens),
-		}, request)
-		if runErr != nil {
-			return types.NewErrorWithStatusCode(runErr, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		for _, quote := range []*billingexpr.BillingSnapshot{snap, info.OverrideBillingSnapshot} {
+			if quote == nil || quote.EstimatedImageCount == nil {
+				continue
+			}
+			cost, trace, runErr := billingexpr.RunExprByHashWithRequest(quote.ExprString, quote.ExprHash, billingexpr.TokenParams{
+				P: float64(quote.EstimatedPromptTokens), C: float64(quote.EstimatedCompletionTokens), Len: float64(quote.EstimatedPromptTokens),
+			}, request)
+			if runErr != nil {
+				return types.NewErrorWithStatusCode(runErr, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+			beforeGroup := cost / 1_000_000 * quote.QuotaPerUnit
+			if trace.BillingUnit != billingexpr.BillingUnitRequest && quote.PreConsumeMultiplier != 0 {
+				beforeGroup *= quote.PreConsumeMultiplier
+			}
+			if quote == snap {
+				quote.GroupRatio = info.PriceData.GroupRatioInfo.GroupRatio
+			}
+			amount, quoteErr := billingexpr.QuotaRoundStrict(beforeGroup * quote.GroupRatio)
+			if quoteErr != nil {
+				return types.NewErrorWithStatusCode(quoteErr, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+			quote.EstimatedImageCount = trace.ImageCount
+			quote.EstimatedQuotaBeforeGroup = beforeGroup
+			quote.EstimatedQuotaAfterGroup = amount
+			quote.EstimatedTier = trace.MatchedTier
+			quote.EstimatedBillingUnit = trace.BillingUnit
+			quote.EstimatedFixedPrice = trace.FixedPrice
 		}
-		beforeGroup := cost / 1_000_000 * snap.QuotaPerUnit
-		if trace.BillingUnit != billingexpr.BillingUnitRequest && snap.PreConsumeMultiplier != 0 {
-			beforeGroup *= snap.PreConsumeMultiplier
-		}
-		quota, err = billingexpr.QuotaRoundStrict(beforeGroup * info.PriceData.GroupRatioInfo.GroupRatio)
-		if err == nil {
-			snap.EstimatedImageCount = trace.ImageCount
-			snap.EstimatedQuotaBeforeGroup = beforeGroup
-			snap.EstimatedQuotaAfterGroup = quota
-			snap.EstimatedTier = trace.MatchedTier
-			snap.EstimatedBillingUnit = trace.BillingUnit
-			snap.EstimatedFixedPrice = trace.FixedPrice
-			snap.GroupRatio = info.PriceData.GroupRatioInfo.GroupRatio
-		}
+		quota = estimatedBillingQuote(info).EstimatedQuotaAfterGroup
 	} else {
 		quantity := 1
 		if info.PriceData.UsePrice {

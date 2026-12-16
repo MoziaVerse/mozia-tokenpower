@@ -413,11 +413,9 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 		return errors.New("quota cannot be negative")
 	}
 	if common.RedisEnabled {
-		gopool.Go(func() {
-			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
-				common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
-			}
-		})
+		if _, err := cacheApplyTokenQuotaDelta(id, key, -int64(quota)); err != nil {
+			common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
+		}
 	}
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)

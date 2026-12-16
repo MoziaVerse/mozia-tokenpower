@@ -38,7 +38,11 @@ import {
 import { CachedPriceCell } from '../components/cached-price-cell'
 import { ModelCard } from '../components/model-card'
 import { ModelCardGrid } from '../components/model-card-grid'
+import { ModelDetailsContent } from '../components/model-details'
+import { ModelPriceCell } from '../components/model-price-cell'
 import type { PricingModel } from '../types'
+
+vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
 
 function pricingModel(overrides: Partial<PricingModel> = {}): PricingModel {
   return {
@@ -848,5 +852,52 @@ describe('model cards', () => {
     expect(spans).toHaveLength(1)
     expect(spans[0]).toHaveClass('bg-amber-500')
     vi.useRealTimers()
+  })
+
+  it('shows discounted price, strikethrough original price, and badge in cards, table cells, and details', () => {
+    const model = pricingModel({
+      model_name: 'claude-opus-4-7',
+      model_ratio: 5,
+      completion_ratio: 5,
+      enable_groups: ['default'],
+      group_ratio: { default: 0.35 },
+      customer_discount_factor: 0.35,
+      customer_discount_source: 'user_override',
+    })
+
+    const { unmount } = render(<ModelCard model={model} onClick={vi.fn()} />)
+    expect(screen.getByText('65% off')).toBeInTheDocument()
+    expect(screen.getByText('Personal discount')).toBeInTheDocument()
+    expect(screen.getByText('$3.5')).toBeInTheDocument()
+    expect(screen.getByText('$10')).toHaveClass('line-through')
+    expect(screen.getByText('$17.5')).toBeInTheDocument()
+    expect(screen.getByText('$50')).toHaveClass('line-through')
+    unmount()
+
+    const cellRender = render(<ModelPriceCell model={model} />)
+    expect(screen.getByText('65% off')).toBeInTheDocument()
+    expect(screen.getByText('3.5')).toBeInTheDocument()
+    expect(screen.getByText('10')).toHaveClass('line-through')
+    cellRender.unmount()
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelDetailsContent
+          model={model}
+          groupRatio={model.group_ratio ?? {}}
+          rawGroupRatio={{ default: 1 }}
+          usableGroup={{ default: { desc: 'Default group', ratio: 1 } }}
+          endpointMap={{}}
+          autoGroups={[]}
+          priceRate={1}
+          usdExchangeRate={1}
+          tokenUnit='M'
+        />
+      </QueryClientProvider>
+    )
+    expect(screen.getByText('Your Price')).toBeInTheDocument()
+    expect(screen.getAllByText('$3.5').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText('$10')[0]).toHaveClass('line-through')
+    expect(screen.getAllByText('65% off').length).toBeGreaterThanOrEqual(2)
   })
 })

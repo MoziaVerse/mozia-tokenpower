@@ -25,11 +25,15 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 			filtered = append(filtered, item)
 			continue
 		}
+		groups := make([]string, 0, len(item.EnableGroup))
 		for _, group := range item.EnableGroup {
 			if _, ok := usableGroup[group]; ok {
-				filtered = append(filtered, item)
-				break
+				groups = append(groups, group)
 			}
+		}
+		if len(groups) > 0 {
+			item.EnableGroup = groups
+			filtered = append(filtered, item)
 		}
 	}
 	return filtered
@@ -74,9 +78,9 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
-	applyCustomerPricing(pricing, groupRatio, c.GetInt("id"))
-	c.Header("Cache-Control", "private, no-store")
-	c.JSON(200, gin.H{
+	viewerUserID := c.GetInt("id")
+	applyCustomerPricing(pricing, groupRatio, viewerUserID)
+	payload := gin.H{
 		"success":            true,
 		"data":               pricing,
 		"vendors":            model.GetVendors(),
@@ -85,7 +89,12 @@ func GetPricing(c *gin.Context) {
 		"supported_endpoint": model.GetSupportedEndpointMap(),
 		"auto_groups":        service.GetUserAutoGroup(group),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
-	})
+	}
+	if summary := model.GetMoziaCustomerPricingSummary(viewerUserID); summary != nil {
+		payload["customer_pricing"] = summary
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(200, payload)
 }
 
 func ResetModelRatio(c *gin.Context) {

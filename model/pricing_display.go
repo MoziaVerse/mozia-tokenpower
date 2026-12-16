@@ -43,6 +43,8 @@ type PricingOfficialDiscount struct {
 }
 
 func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved MoziaResolvedCustomerPricing) float64 {
+	pricing.CustomerDiscountFactor = 0
+	pricing.CustomerDiscountSource = ""
 	factor := resolved.OfficialFactor * platformExprBaseUnitScale(*pricing)
 	if resolved.Mode == MoziaPriceBookItemModeCustomExpr && resolved.CustomExpr != "" {
 		factor, _ = billing_setting.CurrencyToBaseUnitScale(resolved.CustomCurrency)
@@ -52,6 +54,7 @@ func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved
 		pricing.BillingMode = billing_setting.BillingModeTieredExpr
 		pricing.BillingExpr = resolved.CustomExpr
 		pricing.BillingPluginVariants = nil
+		pricing.CustomerDiscountSource = "custom_expr"
 		if resolved.HasOverride && resolved.OverrideDiscount > 0 {
 			base, scale, err := ActivePriceBookBaseline(pricing.ModelName, false, nil)
 			if err == nil && base != "" {
@@ -63,11 +66,22 @@ func (pricing *Pricing) ApplyCustomerPricing(groups map[string]float64, resolved
 					contract[0].OurAmountUSD != nil && offer[0].OurAmountUSD != nil {
 					if *offer[0].OurAmountUSD < *contract[0].OurAmountUSD {
 						pricing.BillingExpr, factor = base, offerFactor
+						pricing.CustomerDiscountFactor = resolved.OverrideDiscount
+						pricing.CustomerDiscountSource = "user_override"
 					}
 				} else {
 					pricing.CompareWholeRequest = true
 				}
 			}
+		}
+	} else if resolved.OfficialFactor > 0 && math.Abs(resolved.OfficialFactor-1.0) > 1e-9 {
+		pricing.CustomerDiscountFactor = resolved.OfficialFactor
+		if resolved.HasOverride && math.Abs(resolved.OfficialFactor-resolved.OverrideDiscount) <= 1e-9 {
+			pricing.CustomerDiscountSource = "user_override"
+		} else if resolved.PriceBookCode != "" && !resolved.IsDefaultPriceBook {
+			pricing.CustomerDiscountSource = "price_book"
+		} else {
+			pricing.CustomerDiscountSource = "default_price_book"
 		}
 	}
 	if factor != 1 && len(groups) > 0 {

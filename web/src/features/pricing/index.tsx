@@ -16,11 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Tag } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { PublicLayout } from '@/components/layout'
 import { PageTransition } from '@/components/page-transition'
+import { Badge } from '@/components/ui/badge'
+import { toIntlLocale } from '@/i18n/languages'
 
 import {
   LoadingSkeleton,
@@ -35,9 +38,12 @@ import {
 import { EXCLUDED_GROUPS, VIEW_MODES } from './constants'
 import { useFilters } from './hooks/use-filters'
 import { usePricingData } from './hooks/use-pricing-data'
+import { formatDiscountTag, isDiscountFactor } from './lib/discount'
 
 export function Pricing() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const language = i18n.resolvedLanguage || i18n.language || 'en'
+  const intlLocale = toIntlLocale(language)
   const [selectedModelName, setSelectedModelName] = useState<string | null>(
     null
   )
@@ -49,6 +55,7 @@ export function Pricing() {
     usableGroup,
     endpointMap,
     autoGroups,
+    customerPricing,
     isLoading,
     priceRate,
     usdExchangeRate,
@@ -225,6 +232,82 @@ export function Pricing() {
             />
 
             <main className='min-w-0 space-y-4'>
+              {customerPricing && (
+                <section
+                  aria-label={t('Your Active Pricing')}
+                  className='flex flex-col gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-3 text-sm'
+                >
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <Tag className='size-4 shrink-0 text-emerald-600 dark:text-emerald-400' />
+                    <span className='font-medium'>
+                      {t('Your Active Pricing')}
+                    </span>
+                    {!customerPricing.is_default_price_book &&
+                      customerPricing.price_book_name && (
+                        <Badge variant='secondary' className='text-xs'>
+                          {customerPricing.price_book_name}
+                        </Badge>
+                      )}
+                    {isDiscountFactor(
+                      customerPricing.default_official_discount
+                    ) && (
+                      <Badge
+                        variant='outline'
+                        className='border-emerald-500/30 bg-emerald-500/10 text-xs text-emerald-700 tabular-nums dark:text-emerald-400'
+                      >
+                        {formatDiscountTag(
+                          customerPricing.default_official_discount,
+                          language,
+                          t
+                        )}
+                      </Badge>
+                    )}
+                    <span className='text-muted-foreground text-xs'>
+                      {t(
+                        'Prices shown below already reflect your active discounts.'
+                      )}
+                    </span>
+                  </div>
+                  {customerPricing.active_overrides &&
+                    customerPricing.active_overrides.length > 0 && (
+                      <div className='flex flex-wrap items-center gap-1.5 text-xs'>
+                        <span className='text-muted-foreground'>
+                          {t('Personal model discounts')}:
+                        </span>
+                        {customerPricing.active_overrides.map((override) => (
+                          <button
+                            key={override.model_name}
+                            type='button'
+                            onClick={() => setSearchInput(override.model_name)}
+                            className='bg-background/80 hover:bg-background inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 transition-colors'
+                          >
+                            <span className='font-mono'>
+                              {override.model_name}
+                            </span>
+                            <span className='font-medium text-emerald-700 tabular-nums dark:text-emerald-400'>
+                              {formatDiscountTag(
+                                override.official_discount,
+                                language,
+                                t
+                              )}
+                            </span>
+                            {override.expires_at ? (
+                              <span className='text-muted-foreground'>
+                                ·{' '}
+                                {t('until {{date}}', {
+                                  date: new Date(
+                                    override.expires_at * 1000
+                                  ).toLocaleDateString(intlLocale),
+                                })}
+                              </span>
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                </section>
+              )}
+
               <PricingToolbar
                 filteredCount={filteredModels.length}
                 totalCount={models?.length}
@@ -268,6 +351,7 @@ export function Pricing() {
               }}
               model={selectedModel}
               groupRatio={selectedModel.group_ratio ?? groupRatio ?? {}}
+              rawGroupRatio={groupRatio ?? {}}
               usableGroup={usableGroup || {}}
               endpointMap={
                 (endpointMap as Record<

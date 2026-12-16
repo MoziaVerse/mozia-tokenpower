@@ -6,7 +6,7 @@ import (
 
 	"math"
 	"regexp"
-
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,16 +132,30 @@ type MoziaPriceBookSnapshot struct {
 }
 
 type MoziaResolvedCustomerPricing struct {
-	Applied          bool
-	PriceBookId      int64
-	PriceBookCode    string
-	Mode             string
-	OfficialFactor   float64
-	CustomExpr       string
-	CustomCurrency   string
-	HasOverride      bool
-	OverrideDiscount float64
-	OverrideSource   string
+	Applied            bool
+	PriceBookId        int64
+	PriceBookCode      string
+	IsDefaultPriceBook bool
+	Mode               string
+	OfficialFactor     float64
+	CustomExpr         string
+	CustomCurrency     string
+	HasOverride        bool
+	OverrideDiscount   float64
+	OverrideSource     string
+}
+
+type MoziaCustomerPricingOverrideSummary struct {
+	ModelName        string  `json:"model_name"`
+	OfficialDiscount float64 `json:"official_discount"`
+	ExpiresAt        int64   `json:"expires_at,omitempty"`
+}
+
+type MoziaCustomerPricingSummary struct {
+	PriceBookName           string                                `json:"price_book_name,omitempty"`
+	IsDefaultPriceBook      bool                                  `json:"is_default_price_book"`
+	DefaultOfficialDiscount float64                               `json:"default_official_discount,omitempty"`
+	ActiveOverrides         []MoziaCustomerPricingOverrideSummary `json:"active_overrides,omitempty"`
 }
 
 var priceBookReloadMu sync.Mutex
@@ -284,16 +298,17 @@ func ResolveMoziaCustomerPricing(userId int, billingModelName string, originMode
 	if item, found := lookupPriceBookItem(bookEntry.ItemsByModel, originModelName, billingModelName); found {
 		if item.Mode == MoziaPriceBookItemModeCustomExpr && strings.TrimSpace(item.CustomExpr) != "" {
 			return MoziaResolvedCustomerPricing{
-				Applied:          true,
-				PriceBookId:      bookEntry.Book.Id,
-				PriceBookCode:    bookEntry.Book.Code,
-				Mode:             MoziaPriceBookItemModeCustomExpr,
-				OfficialFactor:   1.0,
-				CustomExpr:       strings.TrimSpace(item.CustomExpr),
-				CustomCurrency:   item.Currency,
-				HasOverride:      hasOverride,
-				OverrideDiscount: overrideDiscount,
-				OverrideSource:   overrideSource,
+				Applied:            true,
+				PriceBookId:        bookEntry.Book.Id,
+				PriceBookCode:      bookEntry.Book.Code,
+				IsDefaultPriceBook: bookEntry.Book.IsDefault,
+				Mode:               MoziaPriceBookItemModeCustomExpr,
+				OfficialFactor:     1.0,
+				CustomExpr:         strings.TrimSpace(item.CustomExpr),
+				CustomCurrency:     item.Currency,
+				HasOverride:        hasOverride,
+				OverrideDiscount:   overrideDiscount,
+				OverrideSource:     overrideSource,
 			}
 		}
 		factor := item.OfficialDiscount
@@ -301,14 +316,15 @@ func ResolveMoziaCustomerPricing(userId int, billingModelName string, originMode
 			factor = overrideDiscount
 		}
 		return MoziaResolvedCustomerPricing{
-			Applied:          hasOverride || !bookEntry.Book.IsDefault || math.Abs(factor-1.0) > 1e-12,
-			PriceBookId:      bookEntry.Book.Id,
-			PriceBookCode:    bookEntry.Book.Code,
-			Mode:             MoziaPriceBookItemModeOfficialDiscount,
-			OfficialFactor:   factor,
-			HasOverride:      hasOverride,
-			OverrideDiscount: overrideDiscount,
-			OverrideSource:   overrideSource,
+			Applied:            hasOverride || !bookEntry.Book.IsDefault || math.Abs(factor-1.0) > 1e-12,
+			PriceBookId:        bookEntry.Book.Id,
+			PriceBookCode:      bookEntry.Book.Code,
+			IsDefaultPriceBook: bookEntry.Book.IsDefault,
+			Mode:               MoziaPriceBookItemModeOfficialDiscount,
+			OfficialFactor:     factor,
+			HasOverride:        hasOverride,
+			OverrideDiscount:   overrideDiscount,
+			OverrideSource:     overrideSource,
 		}
 	}
 
@@ -317,15 +333,82 @@ func ResolveMoziaCustomerPricing(userId int, billingModelName string, originMode
 		factor = overrideDiscount
 	}
 	return MoziaResolvedCustomerPricing{
-		Applied:          hasOverride || !bookEntry.Book.IsDefault || math.Abs(factor-1.0) > 1e-12,
-		PriceBookId:      bookEntry.Book.Id,
-		PriceBookCode:    bookEntry.Book.Code,
-		Mode:             MoziaPriceBookItemModeOfficialDiscount,
-		OfficialFactor:   factor,
-		HasOverride:      hasOverride,
-		OverrideDiscount: overrideDiscount,
-		OverrideSource:   overrideSource,
+		Applied:            hasOverride || !bookEntry.Book.IsDefault || math.Abs(factor-1.0) > 1e-12,
+		PriceBookId:        bookEntry.Book.Id,
+		PriceBookCode:      bookEntry.Book.Code,
+		IsDefaultPriceBook: bookEntry.Book.IsDefault,
+		Mode:               MoziaPriceBookItemModeOfficialDiscount,
+		OfficialFactor:     factor,
+		HasOverride:        hasOverride,
+		OverrideDiscount:   overrideDiscount,
+		OverrideSource:     overrideSource,
 	}
+}
+
+// GetMoziaCustomerPricingSummary returns customer-safe summary metadata about
+// the viewer's active price book binding and personal model discount overrides.
+// Returns nil when the viewer is on the default 1.0x book with no active overrides.
+func GetMoziaCustomerPricingSummary(userId int) *MoziaCustomerPricingSummary {
+	snap := GetMoziaPriceBookSnapshot()
+	now := time.Now().Unix()
+
+	var bookEntry *MoziaPriceBookCacheEntry
+	if userId > 0 {
+		if bookID, bound := snap.UserBindings[userId]; bound {
+			if candidate := snap.BooksByID[bookID]; candidate != nil && candidate.Book.Enabled {
+				bookEntry = candidate
+			}
+		}
+	}
+	if bookEntry == nil && snap.DefaultBook != nil && snap.DefaultBook.Book.Enabled {
+		bookEntry = snap.DefaultBook
+	}
+
+	summary := &MoziaCustomerPricingSummary{
+		IsDefaultPriceBook: true,
+	}
+	if bookEntry != nil {
+		summary.PriceBookName = strings.TrimSpace(bookEntry.Book.Name)
+		summary.IsDefaultPriceBook = bookEntry.Book.IsDefault
+		summary.DefaultOfficialDiscount = bookEntry.Book.DefaultOfficialDiscount
+	}
+
+	if userId > 0 {
+		if byModel := snap.UserOverrides[userId]; len(byModel) > 0 {
+			overrides := make([]MoziaCustomerPricingOverrideSummary, 0, len(byModel))
+			for modelName, list := range byModel {
+				var best *MoziaUserPriceOverride
+				for i := range list {
+					ov := &list[i]
+					if ov.Expired(now) || ov.OfficialDiscount <= 0 {
+						continue
+					}
+					if best == nil || ov.OfficialDiscount < best.OfficialDiscount ||
+						(math.Abs(ov.OfficialDiscount-best.OfficialDiscount) <= 1e-12 &&
+							(ov.ExpiresAt == 0 || (best.ExpiresAt > 0 && ov.ExpiresAt > best.ExpiresAt))) {
+						best = ov
+					}
+				}
+				if best != nil {
+					overrides = append(overrides, MoziaCustomerPricingOverrideSummary{
+						ModelName:        modelName,
+						OfficialDiscount: best.OfficialDiscount,
+						ExpiresAt:        best.ExpiresAt,
+					})
+				}
+			}
+			slices.SortFunc(overrides, func(a, b MoziaCustomerPricingOverrideSummary) int {
+				return strings.Compare(a.ModelName, b.ModelName)
+			})
+			summary.ActiveOverrides = overrides
+		}
+	}
+
+	hasDiscountDefault := summary.DefaultOfficialDiscount > 0 && math.Abs(summary.DefaultOfficialDiscount-1.0) > 1e-9
+	if summary.IsDefaultPriceBook && !hasDiscountDefault && len(summary.ActiveOverrides) == 0 {
+		return nil
+	}
+	return summary
 }
 
 // ValidateOfficialDiscountFactor validates a positive official price multiplier.

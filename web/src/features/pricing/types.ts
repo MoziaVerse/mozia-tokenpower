@@ -80,6 +80,12 @@ export type PricingModel = {
   key?: string
   group_ratio?: Record<string, number>
   compare_whole_request?: boolean
+  customer_discount_factor?: number
+  customer_discount_source?:
+    | 'default_price_book'
+    | 'price_book'
+    | 'user_override'
+    | 'custom_expr'
   /** Billing mode (e.g. "tiered_expr") used to flag dynamic pricing */
   billing_mode?: string
   /** Raw expression describing dynamic / tiered billing */
@@ -122,6 +128,19 @@ export type ModelCapability =
   | 'caching'
   | 'embeddings'
 
+export type CustomerPricingOverrideSummary = {
+  model_name: string
+  official_discount: number
+  expires_at?: number
+}
+
+export type CustomerPricingSummary = {
+  price_book_name?: string
+  is_default_price_book: boolean
+  default_official_discount?: number
+  active_overrides?: CustomerPricingOverrideSummary[]
+}
+
 export type PricingData = {
   success: boolean
   message?: string
@@ -131,6 +150,7 @@ export type PricingData = {
   usable_group: Record<string, { desc: string; ratio: number }>
   supported_endpoint: Record<string, string>
   auto_groups: string[]
+  customer_pricing?: CustomerPricingSummary
 }
 
 export type TokenUnit = 'M' | 'K'

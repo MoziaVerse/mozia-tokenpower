@@ -74,6 +74,7 @@ export function usePricingData(enabled = true) {
     usableGroup: data?.usable_group ?? {},
     endpointMap: data?.supported_endpoint ?? {},
     autoGroups: data?.auto_groups ?? [],
+    customerPricing: data?.customer_pricing ?? null,
     isLoading,
     error,
     refetch,

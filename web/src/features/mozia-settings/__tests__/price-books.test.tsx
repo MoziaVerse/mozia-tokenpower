@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -277,6 +283,33 @@ describe('MoziaPriceBooksPage', () => {
     // Official model appears automatically in the unified matrix without manual entry
     await waitFor(() => {
       expect(screen.getByText('deepseek/deepseek-v3')).toBeInTheDocument()
+    })
+
+    // Open "Add Model Rule" dialog and verify the model dropdown portals outside
+    // [role="dialog"] (avoiding transform containing-block offset/clipping) and
+    // renders & filters option descriptions while keeping the dialog open on select.
+    const addModelRuleBtn = screen.getAllByRole('button', {
+      name: /Add model price rule|添加模型规则/i,
+    })[0]
+    await user.click(addModelRuleBtn)
+    const addDialog = await screen.findByRole('dialog')
+    const modelInput = within(addDialog).getByRole('combobox')
+    await user.click(modelInput)
+    const listbox = await screen.findByRole('listbox')
+    expect(addDialog.contains(listbox)).toBe(false)
+    expect(within(listbox).getByText(/DeepSeek/)).toBeInTheDocument()
+    await user.type(modelInput, 'DeepSeek')
+    const option = within(listbox).getByRole('option', {
+      name: /deepseek\/deepseek-v3/,
+    })
+    fireEvent.mouseDown(option)
+    expect(modelInput).toHaveValue('deepseek/deepseek-v3')
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    await user.click(
+      within(addDialog).getByRole('button', { name: /^Cancel$|^取消$/i })
+    )
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     })
 
     // 1-click "Set rule" pre-fills the model and allows applying 70% preset chip

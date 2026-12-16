@@ -30,6 +30,10 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 import { DEFAULT_TOKEN_UNIT } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
 import {
+  getOriginalDisplayGroupRatio,
+  hasCustomerDiscount,
+} from '../lib/discount'
+import {
   getCardExamplePrice,
   getDynamicDisplayGroupRatio,
   getDynamicPriceUnitLabelKey,
@@ -41,6 +45,7 @@ import { isTokenBasedModel } from '../lib/model-helpers'
 import { formatPrice, formatRequestPrice } from '../lib/price'
 import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
 import type { PricingModel, PriceType, TokenUnit } from '../types'
+import { CustomerDiscountBadge } from './customer-discount-badge'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
 
@@ -94,12 +99,40 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       usdExchangeRate,
     ]
   )
+  const discounted = hasCustomerDiscount(props.model)
+  const originalGroupRatio = useMemo(
+    () => getOriginalDisplayGroupRatio(props.model, props.selectedGroup),
+    [props.model, props.selectedGroup]
+  )
   const dynamicSummary = useMemo(
     () => getDynamicPricingSummary(props.model, dynamicPriceOptions),
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [props.model, dynamicPriceOptions, currency]
   )
+  const originalDynamicSummary = useMemo(
+    () =>
+      originalGroupRatio != null
+        ? getDynamicPricingSummary(props.model, {
+            ...dynamicPriceOptions,
+            groupRatioMultiplier: originalGroupRatio,
+          })
+        : null,
+    // Currency is read indirectly by the price formatter.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [props.model, dynamicPriceOptions, originalGroupRatio, currency]
+  )
+  const originalDynamicByKey = useMemo(() => {
+    if (!originalDynamicSummary) return null
+    const map = new Map<string, string>()
+    for (const entry of [
+      ...originalDynamicSummary.primaryEntries,
+      ...originalDynamicSummary.secondaryEntries,
+    ]) {
+      map.set(entry.key, entry.formattedRange ?? entry.formatted)
+    }
+    return map
+  }, [originalDynamicSummary])
   const cardExamplePrice = useMemo(
     () => getCardExamplePrice(props.model, dynamicPriceOptions),
     // Currency is read indirectly by the price formatter.
@@ -166,12 +199,17 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
                       {label}
                     </span>
                   )}
-                  <span className='flex flex-wrap items-baseline gap-x-1 font-mono text-sm font-semibold tabular-nums'>
+                  <span className='flex flex-wrap items-baseline gap-x-1.5 font-mono text-sm font-semibold tabular-nums'>
                     <span>{entry.formattedRange ?? entry.formatted}</span>
                     <span className='text-muted-foreground text-xs font-normal whitespace-nowrap'>
                       {' '}
                       / {unitLabel}
                     </span>
+                    {discounted && originalDynamicByKey?.get(entry.key) && (
+                      <span className='text-muted-foreground/60 text-xs font-normal line-through'>
+                        {originalDynamicByKey.get(entry.key)}
+                      </span>
+                    )}
                   </span>
                 </div>
               )
@@ -229,38 +267,70 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
     priceSummary = prices.map((price) => (
       <div key={price.type} className='flex min-w-0 flex-col gap-1'>
         <span className='text-muted-foreground text-xs'>{price.label}</span>
-        <span className='font-mono text-sm font-semibold tabular-nums'>
-          {formatPrice(
-            props.model,
-            price.type,
-            tokenUnit,
-            showRechargePrice,
-            priceRate,
-            usdExchangeRate,
-            props.selectedGroup
-          )}
-          <span className='text-muted-foreground text-xs font-normal'>
-            {' '}
-            / {tokenUnitLabel}
+        <span className='flex flex-wrap items-baseline gap-x-1.5 font-mono text-sm font-semibold tabular-nums'>
+          <span>
+            {formatPrice(
+              props.model,
+              price.type,
+              tokenUnit,
+              showRechargePrice,
+              priceRate,
+              usdExchangeRate,
+              props.selectedGroup
+            )}
+            <span className='text-muted-foreground text-xs font-normal'>
+              {' '}
+              / {tokenUnitLabel}
+            </span>
           </span>
+          {discounted && originalGroupRatio != null && (
+            <span className='text-muted-foreground/60 text-xs font-normal line-through'>
+              {formatPrice(
+                props.model,
+                price.type,
+                tokenUnit,
+                showRechargePrice,
+                priceRate,
+                usdExchangeRate,
+                props.selectedGroup,
+                true,
+                originalGroupRatio
+              )}
+            </span>
+          )}
         </span>
       </div>
     ))
   } else {
     priceSummary = (
       <div className='col-span-full flex min-w-0 flex-col gap-1'>
-        <span className='font-mono text-sm font-semibold tabular-nums'>
-          {formatRequestPrice(
-            props.model,
-            showRechargePrice,
-            priceRate,
-            usdExchangeRate,
-            props.selectedGroup
-          )}
-          <span className='text-muted-foreground text-xs font-normal'>
-            {' '}
-            / {t('request')}
+        <span className='flex flex-wrap items-baseline gap-x-1.5 font-mono text-sm font-semibold tabular-nums'>
+          <span>
+            {formatRequestPrice(
+              props.model,
+              showRechargePrice,
+              priceRate,
+              usdExchangeRate,
+              props.selectedGroup
+            )}
+            <span className='text-muted-foreground text-xs font-normal'>
+              {' '}
+              / {t('request')}
+            </span>
           </span>
+          {discounted && originalGroupRatio != null && (
+            <span className='text-muted-foreground/60 text-xs font-normal line-through'>
+              {formatRequestPrice(
+                props.model,
+                showRechargePrice,
+                priceRate,
+                usdExchangeRate,
+                props.selectedGroup,
+                true,
+                originalGroupRatio
+              )}
+            </span>
+          )}
         </span>
       </div>
     )
@@ -330,7 +400,10 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
           aria-label={t('Pricing')}
           className='mt-auto flex min-w-0 flex-col gap-1.5'
         >
-          <ModelBillingModeBadge model={props.model} appearance='caption' />
+          <div className='flex flex-wrap items-center gap-1.5'>
+            <ModelBillingModeBadge model={props.model} appearance='caption' />
+            <CustomerDiscountBadge model={props.model} />
+          </div>
           {dynamicSummary?.providerCount && (
             <span className='text-muted-foreground text-xs break-words'>
               {t('{{count}} providers', {

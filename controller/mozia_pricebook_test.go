@@ -125,6 +125,8 @@ func TestCustomerCatalogChoosesOneWholeQuote(t *testing.T) {
 	flat.ApplyCustomerPricing(groups, resolved)
 	assert.Equal(t, official, flat.BillingExpr)
 	assert.Equal(t, 0.5, flat.GroupRatio["default"])
+	assert.Equal(t, 0.5, flat.CustomerDiscountFactor)
+	assert.Equal(t, "user_override", flat.CustomerDiscountSource)
 	assert.Zero(t, flat.GroupRatio["free"])
 	assert.Equal(t, 1.0, groups["default"])
 	resolved.CustomExpr = `tier("contract", p * 2 + c * 8)`
@@ -132,6 +134,26 @@ func TestCustomerCatalogChoosesOneWholeQuote(t *testing.T) {
 	tokens.ApplyCustomerPricing(groups, resolved)
 	assert.True(t, tokens.CompareWholeRequest)
 	assert.Equal(t, resolved.CustomExpr, tokens.BillingExpr)
+	assert.Zero(t, tokens.CustomerDiscountFactor)
+	assert.Equal(t, "custom_expr", tokens.CustomerDiscountSource)
+
+	defaultDisc := model.Pricing{ModelName: "claude-opus-4-7"}
+	defaultDisc.ApplyCustomerPricing(groups, model.MoziaResolvedCustomerPricing{
+		Applied:            true,
+		PriceBookCode:      model.MoziaPlatformDefaultPriceBookCode,
+		IsDefaultPriceBook: true,
+		Mode:               model.MoziaPriceBookItemModeOfficialDiscount,
+		OfficialFactor:     0.35,
+	})
+	assert.InDelta(t, 0.35, defaultDisc.CustomerDiscountFactor, 1e-9)
+	assert.Equal(t, "default_price_book", defaultDisc.CustomerDiscountSource)
+
+	filtered := filterPricingByUsableGroups([]model.Pricing{
+		{ModelName: "gpt-image-2", EnableGroup: []string{"default", "private"}},
+		{ModelName: "private-only", EnableGroup: []string{"private"}},
+	}, map[string]string{"default": "Default group"})
+	require.Len(t, filtered, 1)
+	assert.Equal(t, []string{"default"}, filtered[0].EnableGroup)
 }
 
 func TestMoziaPriceBookControllerCRUDAndScenarioPack(t *testing.T) {
@@ -205,12 +227,25 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPack(t *testing.T) {
 	assert.InDelta(t, 0.62, model.ResolveMoziaCustomerPricing(396, "vendor/video-v1", "vendor/video-v1").OfficialFactor, 1e-9)
 	assert.InDelta(t, 0.75, model.ResolveMoziaCustomerPricing(396, "other-model", "other-model").OfficialFactor, 1e-9)
 
+	// Customer pricing summary exposes bound book name and active personal overrides without internal notes.
+	summary := model.GetMoziaCustomerPricingSummary(396)
+	require.NotNil(t, summary)
+	assert.Equal(t, "KA VIP 价目表", summary.PriceBookName)
+	assert.False(t, summary.IsDefaultPriceBook)
+	assert.InDelta(t, 0.75, summary.DefaultOfficialDiscount, 1e-9)
+	assert.Empty(t, summary.ActiveOverrides)
+	assert.Nil(t, model.GetMoziaCustomerPricingSummary(0))
+
 	groups := map[string]float64{"default": 2, "free": 0}
 	catalog := []model.Pricing{{ModelName: "vendor/video-v1"}, {ModelName: "other-model"}}
 	applyCustomerPricing(catalog, groups, 396)
 	assert.InDelta(t, 1.24, catalog[0].GroupRatio["default"], 1e-9)
+	assert.InDelta(t, 0.62, catalog[0].CustomerDiscountFactor, 1e-9)
+	assert.Equal(t, "price_book", catalog[0].CustomerDiscountSource)
 	assert.Zero(t, catalog[0].GroupRatio["free"])
 	assert.InDelta(t, 1.5, catalog[1].GroupRatio["default"], 1e-9)
+	assert.InDelta(t, 0.75, catalog[1].CustomerDiscountFactor, 1e-9)
+	assert.Equal(t, "price_book", catalog[1].CustomerDiscountSource)
 	assert.Equal(t, 2.0, groups["default"])
 
 	futureUnix := time.Now().Add(24 * time.Hour).Unix()
@@ -223,6 +258,12 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPack(t *testing.T) {
 	}, UpsertMoziaUserPriceOverride)
 	require.Contains(t, packUpsert.Body.String(), `"success":true`)
 	assert.InDelta(t, 0.00001, model.ResolveMoziaCustomerPricing(396, "vendor/video-v1", "vendor/video-v1").OfficialFactor, 1e-12)
+	withOverrideSummary := model.GetMoziaCustomerPricingSummary(396)
+	require.NotNil(t, withOverrideSummary)
+	require.Len(t, withOverrideSummary.ActiveOverrides, 1)
+	assert.Equal(t, "vendor/video-v1", withOverrideSummary.ActiveOverrides[0].ModelName)
+	assert.InDelta(t, 0.00001, withOverrideSummary.ActiveOverrides[0].OfficialDiscount, 1e-12)
+	assert.Equal(t, futureUnix, withOverrideSummary.ActiveOverrides[0].ExpiresAt)
 
 	// A worse promotional override (0.80) does NOT overwrite or compound with KA's 0.62 after pack deletion!
 	delPack := performJSONRequest(

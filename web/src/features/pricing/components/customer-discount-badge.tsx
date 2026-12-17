@@ -21,32 +21,47 @@ import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 
+import { FILTER_ALL } from '../constants'
 import {
   formatDiscountTag,
-  getDiscountSourceLabelKey,
+  getEffectiveCustomerDiscountFactor,
+  getEffectiveCustomerDiscountSource,
+  hasVaryingGroupDiscounts,
   isDiscountFactor,
 } from '../lib/discount'
 import type { PricingModel } from '../types'
 
 interface CustomerDiscountBadgeProps {
   model: PricingModel
+  selectedGroup?: string
+  group?: string
   className?: string
 }
 
 export function CustomerDiscountBadge(props: CustomerDiscountBadgeProps) {
   const { t, i18n } = useTranslation()
-  const factor = props.model.customer_discount_factor
+  const targetGroup = props.group ?? props.selectedGroup
+  const factor = getEffectiveCustomerDiscountFactor(props.model, targetGroup)
+  const source = getEffectiveCustomerDiscountSource(props.model, targetGroup)
   const discounted = isDiscountFactor(factor)
-  const sourceLabelKey = getDiscountSourceLabelKey(
-    props.model.customer_discount_source
-  )
+  const isCustomPrice = !discounted && source === 'custom_expr'
 
-  if (!discounted && props.model.customer_discount_source !== 'custom_expr') {
+  if (!discounted && !isCustomPrice) {
     return null
   }
 
   const language = i18n.resolvedLanguage || i18n.language || 'en'
-  const discountTag = discounted ? formatDiscountTag(factor, language, t) : null
+  const showFromPrefix =
+    !props.group &&
+    (!props.selectedGroup || props.selectedGroup === FILTER_ALL) &&
+    hasVaryingGroupDiscounts(props.model)
+  const rawDiscountTag = discounted
+    ? formatDiscountTag(factor, language, t)
+    : null
+  const discountTag =
+    rawDiscountTag && showFromPrefix
+      ? t('From {{discount}}', { discount: rawDiscountTag })
+      : rawDiscountTag
 
   return (
     <span
@@ -55,20 +70,19 @@ export function CustomerDiscountBadge(props: CustomerDiscountBadgeProps) {
         props.className
       )}
     >
-      {discountTag && (
+      {discountTag ? (
         <Badge
           variant='outline'
           className='h-5 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-400'
         >
           {discountTag}
         </Badge>
-      )}
-      {sourceLabelKey && (
+      ) : (
         <Badge
           variant='secondary'
           className='h-5 px-1.5 text-[11px] font-medium'
         >
-          {t(sourceLabelKey)}
+          {t('Contract price')}
         </Badge>
       )}
     </span>

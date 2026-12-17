@@ -41,7 +41,11 @@ import {
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
 import { parseTags } from '../lib/filters'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import {
+  getEffectiveDisplayGroup,
+  isTokenBasedModel,
+  withGroupBillingOverride,
+} from '../lib/model-helpers'
 import { formatPrice, formatRequestPrice } from '../lib/price'
 import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
 import type { PricingModel, PriceType, TokenUnit } from '../types'
@@ -74,8 +78,16 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
   const modelIconKey = props.model.icon || props.model.vendor_icon
   const modelIcon = modelIconKey ? getLobeIcon(modelIconKey, 28) : null
   const initial = props.model.model_name?.charAt(0).toUpperCase() || '?'
-  const isUnconfiguredTaskUsage = isUnconfiguredTaskUsageModel(props.model)
-  const billingTime = useBillingTime(props.model.billing_expr)
+  const effectiveGroup = useMemo(
+    () => getEffectiveDisplayGroup(props.model, props.selectedGroup),
+    [props.model, props.selectedGroup]
+  )
+  const displayModel = useMemo(
+    () => withGroupBillingOverride(props.model, effectiveGroup),
+    [props.model, effectiveGroup]
+  )
+  const isUnconfiguredTaskUsage = isUnconfiguredTaskUsageModel(displayModel)
+  const billingTime = useBillingTime(displayModel.billing_expr)
   const currency = useSystemConfigStore((state) => state.config.currency)
   const dynamicPriceOptions = useMemo(
     () => ({
@@ -85,12 +97,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       priceRate,
       usdExchangeRate,
       groupRatioMultiplier: getDynamicDisplayGroupRatio(
-        props.model,
+        displayModel,
         props.selectedGroup
       ),
     }),
     [
-      props.model,
+      displayModel,
       props.selectedGroup,
       billingTime,
       tokenUnit,
@@ -99,28 +111,28 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       usdExchangeRate,
     ]
   )
-  const discounted = hasCustomerDiscount(props.model)
+  const discounted = hasCustomerDiscount(props.model, props.selectedGroup)
   const originalGroupRatio = useMemo(
     () => getOriginalDisplayGroupRatio(props.model, props.selectedGroup),
     [props.model, props.selectedGroup]
   )
   const dynamicSummary = useMemo(
-    () => getDynamicPricingSummary(props.model, dynamicPriceOptions),
+    () => getDynamicPricingSummary(displayModel, dynamicPriceOptions),
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [props.model, dynamicPriceOptions, currency]
+    [displayModel, dynamicPriceOptions, currency]
   )
   const originalDynamicSummary = useMemo(
     () =>
       originalGroupRatio != null
-        ? getDynamicPricingSummary(props.model, {
+        ? getDynamicPricingSummary(displayModel, {
             ...dynamicPriceOptions,
             groupRatioMultiplier: originalGroupRatio,
           })
         : null,
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [props.model, dynamicPriceOptions, originalGroupRatio, currency]
+    [displayModel, dynamicPriceOptions, originalGroupRatio, currency]
   )
   const originalDynamicByKey = useMemo(() => {
     if (!originalDynamicSummary) return null
@@ -134,10 +146,10 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
     return map
   }, [originalDynamicSummary])
   const cardExamplePrice = useMemo(
-    () => getCardExamplePrice(props.model, dynamicPriceOptions),
+    () => getCardExamplePrice(displayModel, dynamicPriceOptions),
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [props.model, dynamicPriceOptions, currency]
+    [displayModel, dynamicPriceOptions, currency]
   )
   let priceSummary: ReactNode
   if (dynamicSummary) {
@@ -401,8 +413,11 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
           className='mt-auto flex min-w-0 flex-col gap-1.5'
         >
           <div className='flex flex-wrap items-center gap-1.5'>
-            <ModelBillingModeBadge model={props.model} appearance='caption' />
-            <CustomerDiscountBadge model={props.model} />
+            <ModelBillingModeBadge model={displayModel} appearance='caption' />
+            <CustomerDiscountBadge
+              model={props.model}
+              selectedGroup={props.selectedGroup}
+            />
           </div>
           {dynamicSummary?.providerCount && (
             <span className='text-muted-foreground text-xs break-words'>

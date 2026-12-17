@@ -63,7 +63,7 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	}
 	groupRatioInfo.BaseGroupRatio = groupRatioInfo.GroupRatio
 
-	resolved := model.ResolveMoziaCustomerPricing(relayInfo.UserId, relayInfo.GetBillingModelName(), relayInfo.OriginModelName)
+	resolved := model.ResolveMoziaCustomerPricingForGroup(relayInfo.UserId, relayInfo.UsingGroup, relayInfo.GetBillingModelName(), relayInfo.OriginModelName)
 	if resolved.Applied && resolved.Mode != model.MoziaPriceBookItemModeCustomExpr {
 		groupRatioInfo.UserModelRatio = resolved.OfficialFactor
 		groupRatioInfo.HasUserModelRatio = math.Abs(resolved.OfficialFactor-1.0) > 1e-12 || resolved.HasOverride
@@ -73,6 +73,35 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	}
 
 	return groupRatioInfo
+}
+
+// RefreshCustomerPricingForSelectedGroup updates GroupRatioInfo for the current
+// selected group and, if cross-group retry switched between groups with a
+// custom_expr or override snapshot, rebuilds the billing snapshot for the new
+// group while leaving the active BillingSession intact.
+func RefreshCustomerPricingForSelectedGroup(c *gin.Context, info *relaycommon.RelayInfo) error {
+	if info == nil {
+		return nil
+	}
+	prevGroup := info.UsingGroup
+	info.PriceData.GroupRatioInfo = HandleGroupRatio(c, info)
+	if info.UsingGroup == prevGroup {
+		return nil
+	}
+	billingModel := info.GetBillingModelName()
+	prevResolved := model.ResolveMoziaCustomerPricingForGroup(info.UserId, prevGroup, billingModel, info.OriginModelName)
+	nextResolved := model.ResolveMoziaCustomerPricingForGroup(info.UserId, info.UsingGroup, billingModel, info.OriginModelName)
+	if prevResolved.Mode != model.MoziaPriceBookItemModeCustomExpr &&
+		nextResolved.Mode != model.MoziaPriceBookItemModeCustomExpr &&
+		info.OverrideBillingSnapshot == nil {
+		return nil
+	}
+	meta := &types.TokenCountMeta{}
+	if imageReq, ok := info.Request.(*dto.ImageRequest); ok && imageReq != nil {
+		meta = imageReq.GetTokenCountMeta()
+	}
+	_, err := ModelPriceHelper(c, info, info.GetEstimatePromptTokens(), meta)
+	return err
 }
 
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
@@ -87,7 +116,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	modelPrice, usePrice := ratio_setting.GetModelPrice(billingModelName, false)
 
 	groupRatioInfo := HandleGroupRatio(c, info)
-	resolvedCustomer := model.ResolveMoziaCustomerPricing(info.UserId, billingModelName, info.OriginModelName)
+	resolvedCustomer := model.ResolveMoziaCustomerPricingForGroup(info.UserId, info.UsingGroup, billingModelName, info.OriginModelName)
 	if resolvedCustomer.Mode == model.MoziaPriceBookItemModeCustomExpr && strings.TrimSpace(resolvedCustomer.CustomExpr) != "" {
 		return modelPriceHelperCustomExpr(c, info, billingModelName, promptTokens, groupRatioInfo, resolvedCustomer, meta)
 	}

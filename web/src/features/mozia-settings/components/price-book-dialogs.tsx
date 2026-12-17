@@ -61,6 +61,7 @@ import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { previewMoziaBillingExpression } from '../api'
 import {
   OVERRIDE_SOURCE_PRESETS,
+  PRICE_BOOK_WILDCARD_MODEL,
   addDaysToLocalDateTimeInput,
   createPriceBookItemSchema,
   createPriceBookSchema,
@@ -80,9 +81,31 @@ import { DiscountPresetChips } from './discount-preset-chips'
 import { MoziaModelPicker } from './mozia-model-picker'
 import { MoziaUserPicker } from './mozia-user-picker'
 
+const ALL_GROUPS_SENTINEL = '__all__'
+
+function buildSelectableGroups(
+  groups: readonly string[],
+  currentValue?: string
+): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of groups) {
+    const trimmed = raw.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  const current = currentValue?.trim()
+  if (current && !seen.has(current)) {
+    result.push(current)
+  }
+  return result
+}
+
 type PriceBookDialogProps = {
   open: boolean
   editing: boolean
+  cloningFromName?: string
   isDefaultBook: boolean
   pending: boolean
   defaultValues: PriceBookFormValues
@@ -104,17 +127,30 @@ export function PriceBookDialog(props: PriceBookDialogProps) {
     }
   }, [form, props.defaultValues, props.open])
 
+  let dialogTitle = t('Create price book')
+  if (props.cloningFromName) {
+    dialogTitle = t('Clone price book')
+  } else if (props.editing) {
+    dialogTitle = t('Edit price book')
+  }
+
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <DialogContent className='sm:max-w-lg'>
         <DialogHeader>
-          <DialogTitle>
-            {props.editing ? t('Edit price book') : t('Create price book')}
-          </DialogTitle>
+          <DialogTitle>{dialogTitle}</DialogTitle>
           <DialogDescription>
-            {t(
-              'Configure an official-price discount schedule with a mandatory fallback factor for newly onboarded models.'
-            )}
+            {props.cloningFromName
+              ? t(
+                  'Create a new price book copying all group and model rules from "{{book}}".',
+                  {
+                    book: props.cloningFromName,
+                    interpolation: { escapeValue: false },
+                  }
+                )
+              : t(
+                  'Configure an official-price discount schedule with a mandatory fallback factor for newly onboarded models.'
+                )}
           </DialogDescription>
         </DialogHeader>
         <Form {...form}>
@@ -256,6 +292,7 @@ type PriceBookItemDialogProps = {
   editing: boolean
   pending: boolean
   bookName?: string
+  groups: readonly string[]
   models: readonly MoziaCatalogModelOption[]
   officialPricingMap: Record<string, MoziaOfficialPricingEntry>
   defaultValues: PriceBookItemFormValues
@@ -274,6 +311,10 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
   const mode = useWatch({
     control: form.control,
     name: 'mode',
+  })
+  const watchedGroupName = useWatch({
+    control: form.control,
+    name: 'group_name',
   })
   const watchedModelName = useWatch({
     control: form.control,
@@ -303,10 +344,25 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
     return () => window.clearTimeout(timer)
   }, [watchedExpr])
 
+  const trimmedGroup = (watchedGroupName ?? '').trim()
   const trimmedModel = (watchedModelName ?? '').trim()
-  const officialEntry = trimmedModel
-    ? props.officialPricingMap[trimmedModel]
-    : undefined
+  const isWildcardModel = trimmedModel === PRICE_BOOK_WILDCARD_MODEL
+  const selectableGroups = useMemo(
+    () => buildSelectableGroups(props.groups, trimmedGroup),
+    [props.groups, trimmedGroup]
+  )
+  const officialEntry =
+    trimmedModel && !isWildcardModel
+      ? props.officialPricingMap[trimmedModel]
+      : undefined
+  let priorityLabel: string | null = null
+  if (trimmedGroup && trimmedModel && !isWildcardModel) {
+    priorityLabel = t('Priority 1: Specific group + specific model')
+  } else if (trimmedGroup && isWildcardModel) {
+    priorityLabel = t('Priority 2: All models in group (*)')
+  } else if (!trimmedGroup && trimmedModel && !isWildcardModel) {
+    priorityLabel = t('Priority 3: Model across all groups')
+  }
 
   const exprPreviewQuery = useQuery({
     queryKey: [
@@ -419,19 +475,80 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
             <FieldGroup>
               <FormField
                 control={form.control}
+                name='group_name'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Group Scope')}</FormLabel>
+                    <FormControl>
+                      <Select<string>
+                        value={field.value || ALL_GROUPS_SENTINEL}
+                        disabled={props.editing || props.pending}
+                        onValueChange={(val) => {
+                          const nextGroup =
+                            !val || val === ALL_GROUPS_SENTINEL ? '' : val
+                          field.onChange(nextGroup)
+                        }}
+                      >
+                        <SelectTrigger className='w-full'>
+                          <SelectValue
+                            placeholder={t('All groups (any group)')}
+                          />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value={ALL_GROUPS_SENTINEL}>
+                              {t('All groups (any group)')}
+                            </SelectItem>
+                            {selectableGroups.map((group) => (
+                              <SelectItem key={group} value={group}>
+                                {group}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Select a channel group to price that upstream tier (supports "*" for all models in the group), or leave as All groups for a model-wide rule.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
                 name='model_name'
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{t('Model')}</FormLabel>
+                    <div className='flex flex-wrap items-center justify-between gap-2'>
+                      <FormLabel>{t('Model')}</FormLabel>
+                      {priorityLabel ? (
+                        <Badge variant='secondary' className='text-[11px]'>
+                          {priorityLabel}
+                        </Badge>
+                      ) : null}
+                    </div>
                     <FormControl>
                       <MoziaModelPicker
                         id='mozia-price-book-item-model'
                         value={field.value}
                         disabled={props.editing || props.pending}
+                        allowWildcard={Boolean(trimmedGroup)}
                         models={props.models}
                         officialPricingMap={props.officialPricingMap}
                         showOfficialBaseline
-                        onChange={(val) => field.onChange(val)}
+                        onChange={(val) => {
+                          field.onChange(val)
+                          if (val.trim() === PRICE_BOOK_WILDCARD_MODEL) {
+                            form.setValue('mode', 'official_discount', {
+                              shouldDirty: true,
+                              shouldValidate: true,
+                            })
+                          }
+                        }}
                       />
                     </FormControl>
                     <FormMessage />
@@ -467,9 +584,9 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                       </button>
                       <button
                         type='button'
-                        disabled={props.pending}
+                        disabled={props.pending || isWildcardModel}
                         onClick={() => field.onChange('custom_expr')}
-                        className={`rounded-lg border p-3 text-left transition-colors ${
+                        className={`rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                           field.value === 'custom_expr'
                             ? 'border-primary bg-primary/5 ring-primary/20 ring-2'
                             : 'hover:bg-muted/50'
@@ -479,9 +596,13 @@ export function PriceBookItemDialog(props: PriceBookItemDialogProps) {
                           {t('Custom Billing Expression')}
                         </div>
                         <p className='text-muted-foreground mt-0.5 text-xs'>
-                          {t(
-                            'Fixed contract formula in CNY or USD (e.g. KA negotiated rate).'
-                          )}
+                          {isWildcardModel
+                            ? t(
+                                'Wildcard "*" only supports Official Discount Factor'
+                              )
+                            : t(
+                                'Fixed contract formula in CNY or USD (e.g. KA negotiated rate).'
+                              )}
                         </p>
                       </button>
                     </div>
@@ -798,6 +919,7 @@ type UserPriceOverrideDialogProps = {
   editing: boolean
   initialUsername?: string
   pending: boolean
+  groups: readonly string[]
   models: readonly MoziaCatalogModelOption[]
   officialPricingMap: Record<string, MoziaOfficialPricingEntry>
   defaultValues: UserPriceOverrideFormValues
@@ -812,6 +934,14 @@ export function UserPriceOverrideDialog(props: UserPriceOverrideDialogProps) {
     resolver: zodResolver(schema),
     defaultValues: props.defaultValues,
   })
+  const watchedGroupName = useWatch({
+    control: form.control,
+    name: 'group_name',
+  })
+  const selectableGroups = useMemo(
+    () => buildSelectableGroups(props.groups, watchedGroupName),
+    [props.groups, watchedGroupName]
+  )
 
   useEffect(() => {
     if (props.open) {
@@ -859,6 +989,51 @@ export function UserPriceOverrideDialog(props: UserPriceOverrideDialogProps) {
 
               <FormField
                 control={form.control}
+                name='group_name'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Group Scope')}</FormLabel>
+                    <FormControl>
+                      <Select<string>
+                        value={field.value || ALL_GROUPS_SENTINEL}
+                        disabled={props.editing || props.pending}
+                        onValueChange={(val) => {
+                          const nextGroup =
+                            !val || val === ALL_GROUPS_SENTINEL ? '' : val
+                          field.onChange(nextGroup)
+                        }}
+                      >
+                        <SelectTrigger className='w-full'>
+                          <SelectValue
+                            placeholder={t('All groups (any group)')}
+                          />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value={ALL_GROUPS_SENTINEL}>
+                              {t('All groups (any group)')}
+                            </SelectItem>
+                            {selectableGroups.map((group) => (
+                              <SelectItem key={group} value={group}>
+                                {group}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Limit this personal discount to one group (e.g. AWS Bedrock), or leave as All groups.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
                 name='model_name'
                 render={({ field }) => (
                   <FormItem>
@@ -868,6 +1043,7 @@ export function UserPriceOverrideDialog(props: UserPriceOverrideDialogProps) {
                         id='mozia-override-model-picker'
                         value={field.value}
                         disabled={props.editing || props.pending}
+                        allowWildcard
                         models={props.models}
                         officialPricingMap={props.officialPricingMap}
                         showOfficialBaseline

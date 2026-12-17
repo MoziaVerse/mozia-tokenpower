@@ -51,16 +51,15 @@ export function getConfiguredGroupRatio(
 }
 
 /**
- * Resolve the group ratio used by model square summary prices.
+ * Resolve the effective display group for a model summary.
  *
- * When no specific group is selected, the model square shows the best price
- * available to the viewer. When a group filter is active, it shows that
- * group's price instead.
+ * When a specific group filter is active and enabled on the model, that group
+ * is selected. Otherwise the enabled group with the lowest ratio wins.
  */
-export function getDisplayGroupRatio(
+export function getEffectiveDisplayGroup(
   model: PricingModel,
   selectedGroup?: string
-): number {
+): string | undefined {
   const modelEnableGroups = Array.isArray(model.enable_groups)
     ? model.enable_groups
     : []
@@ -71,13 +70,14 @@ export function getDisplayGroupRatio(
     selectedGroup !== FILTER_ALL &&
     modelEnableGroups.includes(selectedGroup)
   ) {
-    return getConfiguredGroupRatio(groupRatio, selectedGroup)
+    return selectedGroup
   }
 
   if (modelEnableGroups.length === 0) {
-    return 1
+    return undefined
   }
 
+  let bestGroup: string | undefined
   let minRatio = Number.POSITIVE_INFINITY
 
   for (const group of modelEnableGroups) {
@@ -88,10 +88,54 @@ export function getDisplayGroupRatio(
       ratio < minRatio
     ) {
       minRatio = ratio
+      bestGroup = group
     }
   }
 
-  return minRatio === Number.POSITIVE_INFINITY ? 1 : minRatio
+  return bestGroup ?? modelEnableGroups[0]
+}
+
+/**
+ * Resolve the group ratio used by model square summary prices.
+ *
+ * When no specific group is selected, the model square shows the best price
+ * available to the viewer. When a group filter is active, it shows that
+ * group's price instead.
+ */
+export function getDisplayGroupRatio(
+  model: PricingModel,
+  selectedGroup?: string
+): number {
+  const effectiveGroup = getEffectiveDisplayGroup(model, selectedGroup)
+  if (!effectiveGroup) {
+    return 1
+  }
+  const groupRatio = model.group_ratio || {}
+  return getConfiguredGroupRatio(groupRatio, effectiveGroup)
+}
+
+/**
+ * Return a view of the model with a specific group's custom billing expression
+ * override applied, if one exists.
+ */
+export function withGroupBillingOverride(
+  model: PricingModel,
+  group?: string
+): PricingModel {
+  if (!group || !model.group_billing_overrides) {
+    return model
+  }
+  const override = model.group_billing_overrides[group]
+  if (!override?.billing_expr) {
+    return model
+  }
+  return {
+    ...model,
+    billing_mode: 'tiered_expr',
+    billing_expr: override.billing_expr,
+    billing_plugin_variants: undefined,
+    compare_whole_request: override.compare_whole_request,
+  }
 }
 
 /**

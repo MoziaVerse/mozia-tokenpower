@@ -37,6 +37,7 @@ import {
   getEndpointTypeLabels,
   getQuotaTypeLabels,
 } from '../constants'
+import { formatDiscountTag, isDiscountFactor } from '../lib/discount'
 import { getModelQuotaType, parseTags } from '../lib/filters'
 import type { PricingModel, PricingVendor } from '../types'
 
@@ -69,6 +70,7 @@ export interface PricingSidebarProps {
   vendors: PricingVendor[]
   groups: string[]
   groupRatios?: Record<string, number>
+  groupDiscountFactors?: Record<string, number>
   tags: string[]
   models: PricingModel[]
   hasActiveFilters: boolean
@@ -150,7 +152,8 @@ function FilterSection(props: FilterSectionProps) {
 export const PricingSidebar = memo(function PricingSidebar(
   props: PricingSidebarProps
 ) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const language = i18n.resolvedLanguage || i18n.language || 'en'
   const counts = useMemo(() => {
     const vendors = new Map<string, number>()
     const tags = new Map<string, number>()
@@ -200,11 +203,21 @@ export const PricingSidebar = memo(function PricingSidebar(
       value: FILTER_ALL,
       label: t('All Groups'),
     },
-    ...props.groups.map((group) => ({
-      value: group,
-      label: group,
-      suffix: formatGroupRatio(props.groupRatios?.[group]),
-    })),
+    ...props.groups.map((group) => {
+      const rawRatio = props.groupRatios?.[group]
+      const groupDiscount = props.groupDiscountFactors?.[group]
+      const suffix =
+        rawRatio != null &&
+        Math.abs(rawRatio - 1) <= 1e-9 &&
+        isDiscountFactor(groupDiscount)
+          ? formatDiscountTag(groupDiscount, language, t)
+          : formatGroupRatio(rawRatio)
+      return {
+        value: group,
+        label: group,
+        suffix,
+      }
+    }),
   ]
 
   const quotaOptions: FilterOption[] = [

@@ -425,7 +425,7 @@ func TestTaskPriceBookRepricesBothFrozenQuotes(t *testing.T) {
 			previousRate := operation_setting.USDExchangeRate
 			operation_setting.USDExchangeRate = 1
 			t.Cleanup(func() { operation_setting.USDExchangeRate = previousRate })
-			book := &model.MoziaPriceBookCacheEntry{Book: model.MoziaPriceBook{Id: 2, Enabled: true}, ItemsByModel: map[string]model.MoziaPriceBookItem{name: {ModelName: name, Mode: model.MoziaPriceBookItemModeCustomExpr, CustomExpr: scenario.contract, Currency: "CNY"}}}
+			book := &model.MoziaPriceBookCacheEntry{Book: model.MoziaPriceBook{Id: 2, Enabled: true}, ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{{ModelName: name}: {ModelName: name, Mode: model.MoziaPriceBookItemModeCustomExpr, CustomExpr: scenario.contract, Currency: "CNY"}}}
 			previous := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
 				BooksByID: map[int64]*model.MoziaPriceBookCacheEntry{2: book}, UserBindings: map[int]int64{1: 2},
 				UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{1: {name: {{OfficialDiscount: 0.5}}}},

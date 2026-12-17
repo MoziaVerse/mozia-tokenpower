@@ -44,8 +44,9 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 func applyCustomerPricing(pricing []model.Pricing, groups map[string]float64, userID int) {
 	for i := range pricing {
 		item := &pricing[i]
-		resolved := model.ResolveMoziaCustomerPricing(userID, item.ModelName, item.ModelName)
-		item.ApplyCustomerPricing(groups, resolved)
+		item.ApplyCustomerPricingByGroup(groups, func(group string) model.MoziaResolvedCustomerPricing {
+			return model.ResolveMoziaCustomerPricingForGroup(userID, group, item.ModelName, item.ModelName)
+		})
 	}
 }
 
@@ -90,7 +91,10 @@ func GetPricing(c *gin.Context) {
 		"auto_groups":        service.GetUserAutoGroup(group),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
 	}
-	if summary := model.GetMoziaCustomerPricingSummary(viewerUserID); summary != nil {
+	if groupDiscounts := model.ResolveMoziaGroupDisplayDiscounts(viewerUserID, usableGroup); len(groupDiscounts) > 0 {
+		payload["group_discount_factors"] = groupDiscounts
+	}
+	if summary := model.GetMoziaCustomerPricingSummary(viewerUserID, usableGroup); summary != nil {
 		payload["customer_pricing"] = summary
 	}
 	c.Header("Cache-Control", "private, no-store")

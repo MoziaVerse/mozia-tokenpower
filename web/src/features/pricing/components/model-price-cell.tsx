@@ -34,7 +34,11 @@ import {
   getDynamicPricingSummary,
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import {
+  getEffectiveDisplayGroup,
+  isTokenBasedModel,
+  withGroupBillingOverride,
+} from '../lib/model-helpers'
 import { formatPrice, formatRequestPrice } from '../lib/price'
 import { taskUsageUnitLabel } from '../lib/task-price-display'
 import type { PricingModel, TokenUnit } from '../types'
@@ -60,15 +64,23 @@ export function ModelPriceCell(props: {
   const options = props.options ?? {}
   const tokenUnit = options.tokenUnit ?? DEFAULT_TOKEN_UNIT
   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
-  const billingTime = useBillingTime(props.model.billing_expr)
-  const discounted = hasCustomerDiscount(props.model)
+  const effectiveGroup = useMemo(
+    () => getEffectiveDisplayGroup(props.model, options.selectedGroup),
+    [props.model, options.selectedGroup]
+  )
+  const displayModel = useMemo(
+    () => withGroupBillingOverride(props.model, effectiveGroup),
+    [props.model, effectiveGroup]
+  )
+  const billingTime = useBillingTime(displayModel.billing_expr)
+  const discounted = hasCustomerDiscount(props.model, options.selectedGroup)
   const originalGroupRatio = useMemo(
     () => getOriginalDisplayGroupRatio(props.model, options.selectedGroup),
     [props.model, options.selectedGroup]
   )
   const dynamic = useMemo(
     () =>
-      getDynamicPricingSummary(props.model, {
+      getDynamicPricingSummary(displayModel, {
         priceRate: options.priceRate,
         usdExchangeRate: options.usdExchangeRate,
         showRechargePrice: options.showRechargePrice,
@@ -76,14 +88,14 @@ export function ModelPriceCell(props: {
         tokenUnit,
         showCurrencySymbol: false,
         groupRatioMultiplier: getDynamicDisplayGroupRatio(
-          props.model,
+          displayModel,
           options.selectedGroup
         ),
       }),
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      props.model,
+      displayModel,
       tokenUnit,
       options.priceRate,
       options.usdExchangeRate,
@@ -95,7 +107,7 @@ export function ModelPriceCell(props: {
   )
   const originalDynamicByKey = useMemo(() => {
     if (originalGroupRatio == null) return null
-    const originalSummary = getDynamicPricingSummary(props.model, {
+    const originalSummary = getDynamicPricingSummary(displayModel, {
       priceRate: options.priceRate,
       usdExchangeRate: options.usdExchangeRate,
       showRechargePrice: options.showRechargePrice,
@@ -114,7 +126,7 @@ export function ModelPriceCell(props: {
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    props.model,
+    displayModel,
     tokenUnit,
     options.priceRate,
     options.usdExchangeRate,
@@ -348,7 +360,10 @@ export function ModelPriceCell(props: {
         ))}
       </span>
       <span className='flex flex-wrap items-center gap-1.5'>
-        <CustomerDiscountBadge model={props.model} />
+        <CustomerDiscountBadge
+          model={props.model}
+          selectedGroup={options.selectedGroup}
+        />
         <span
           className='text-muted-foreground min-w-0 text-xs font-normal break-words whitespace-normal sm:truncate'
           title={caption}

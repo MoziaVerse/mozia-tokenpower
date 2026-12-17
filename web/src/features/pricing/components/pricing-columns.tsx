@@ -29,6 +29,10 @@ import { StatusBadge } from '@/components/status-badge'
 import { getLobeIcon } from '@/lib/lobe-icon'
 
 import { parseTags } from '../lib/filters'
+import {
+  getEffectiveDisplayGroup,
+  withGroupBillingOverride,
+} from '../lib/model-helpers'
 import type { PricingModel } from '../types'
 import { CachedPriceCell } from './cached-price-cell'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
@@ -74,9 +78,18 @@ export function usePricingColumns(
     {
       accessorKey: 'quota_type',
       header: t('Type'),
-      cell: ({ row }) => (
-        <ModelBillingModeBadge model={row.original} className='-ml-1.5' />
-      ),
+      cell: ({ row }) => {
+        const effectiveGroup = getEffectiveDisplayGroup(
+          row.original,
+          options.selectedGroup
+        )
+        return (
+          <ModelBillingModeBadge
+            model={withGroupBillingOverride(row.original, effectiveGroup)}
+            className='-ml-1.5'
+          />
+        )
+      },
       size: 110,
       enableSorting: false,
     },

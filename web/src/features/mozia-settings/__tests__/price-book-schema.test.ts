@@ -95,11 +95,12 @@ describe('price book schema and billing page access', () => {
     ).toBe(false)
   })
 
-  it('requires custom_expr only when item mode is custom_expr', () => {
+  it('requires custom_expr only when item mode is custom_expr and validates group/wildcard rules', () => {
     const itemSchema = createPriceBookItemSchema(passthroughT)
 
     expect(
       itemSchema.safeParse({
+        group_name: '',
         model_name: 'deepseek-v3',
         mode: 'official_discount',
         official_discount: 0.85,
@@ -111,6 +112,55 @@ describe('price book schema and billing page access', () => {
 
     expect(
       itemSchema.safeParse({
+        group_name: 'AWS Bedrock',
+        model_name: '*',
+        mode: 'official_discount',
+        official_discount: 0.64,
+        currency: 'CNY',
+        custom_expr: '',
+        note: 'AWS group discount',
+      }).success
+    ).toBe(true)
+
+    expect(
+      itemSchema.safeParse({
+        group_name: '',
+        model_name: '*',
+        mode: 'official_discount',
+        official_discount: 0.64,
+        currency: 'CNY',
+        custom_expr: '',
+        note: '',
+      }).success
+    ).toBe(false)
+
+    expect(
+      itemSchema.safeParse({
+        group_name: 'AWS Bedrock',
+        model_name: '*',
+        mode: 'custom_expr',
+        official_discount: 1,
+        currency: 'USD',
+        custom_expr: 'tier("ka", p * 2 + c * 8)',
+        note: '',
+      }).success
+    ).toBe(false)
+
+    expect(
+      itemSchema.safeParse({
+        group_name: '*',
+        model_name: 'deepseek-v3',
+        mode: 'official_discount',
+        official_discount: 0.8,
+        currency: 'CNY',
+        custom_expr: '',
+        note: '',
+      }).success
+    ).toBe(false)
+
+    expect(
+      itemSchema.safeParse({
+        group_name: '',
         model_name: 'deepseek-v3',
         mode: 'custom_expr',
         official_discount: 1,
@@ -122,6 +172,7 @@ describe('price book schema and billing page access', () => {
 
     expect(
       itemSchema.safeParse({
+        group_name: 'AWS Bedrock',
         model_name: 'deepseek-v3',
         mode: 'custom_expr',
         official_discount: 1,
@@ -132,12 +183,25 @@ describe('price book schema and billing page access', () => {
     ).toBe(true)
   })
 
-  it('rejects whitespace or # in user price override source and formats percentages cleanly', () => {
+  it('rejects whitespace or # in user price override source and allows group wildcard overrides', () => {
     const overrideSchema = createUserPriceOverrideSchema(passthroughT)
 
     expect(
       overrideSchema.safeParse({
         user_id: 396,
+        group_name: 'AWS Bedrock',
+        model_name: '*',
+        official_discount: 0.58,
+        source: 'promo_campaign',
+        expires_at_input: '',
+        note: '',
+      }).success
+    ).toBe(true)
+
+    expect(
+      overrideSchema.safeParse({
+        user_id: 396,
+        group_name: '',
         model_name: 'matrix-tts-v1-hd',
         official_discount: 0.00001,
         source: 'scenario_pack:tts',
@@ -149,6 +213,7 @@ describe('price book schema and billing page access', () => {
     expect(
       overrideSchema.safeParse({
         user_id: 396,
+        group_name: '',
         model_name: 'matrix-tts-v1-hd',
         official_discount: 0.5,
         source: 'bad#source',

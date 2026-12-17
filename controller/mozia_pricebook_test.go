@@ -227,11 +227,9 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPack(t *testing.T) {
 	assert.InDelta(t, 0.62, model.ResolveMoziaCustomerPricing(396, "vendor/video-v1", "vendor/video-v1").OfficialFactor, 1e-9)
 	assert.InDelta(t, 0.75, model.ResolveMoziaCustomerPricing(396, "other-model", "other-model").OfficialFactor, 1e-9)
 
-	// Customer pricing summary exposes bound book name and active personal overrides without internal notes.
+	// Customer pricing summary exposes only effective customer discounts without internal price book names or notes.
 	summary := model.GetMoziaCustomerPricingSummary(396)
 	require.NotNil(t, summary)
-	assert.Equal(t, "KA VIP 价目表", summary.PriceBookName)
-	assert.False(t, summary.IsDefaultPriceBook)
 	assert.InDelta(t, 0.75, summary.DefaultOfficialDiscount, 1e-9)
 	assert.Empty(t, summary.ActiveOverrides)
 	assert.Nil(t, model.GetMoziaCustomerPricingSummary(0))
@@ -283,6 +281,165 @@ func TestMoziaPriceBookControllerCRUDAndScenarioPack(t *testing.T) {
 		"source":            "promo",
 	}, UpsertMoziaUserPriceOverride)
 	require.Contains(t, worsePromo.Body.String(), `"success":true`)
-	// MIN(0.62 KA PriceBook, 0.80 promo) == 0.62!
+	// MIN(0.62 KA PriceBook, 0.80 promo) == 0.62, and shadowed 0.80 override is hidden from customer summary.
 	assert.InDelta(t, 0.62, model.ResolveMoziaCustomerPricing(396, "vendor/video-v1", "vendor/video-v1").OfficialFactor, 1e-9)
+	shadowedSummary := model.GetMoziaCustomerPricingSummary(396)
+	require.NotNil(t, shadowedSummary)
+	assert.Empty(t, shadowedSummary.ActiveOverrides)
+}
+
+func TestMoziaPriceBookGroupDimensionWildcardPrecedenceAndClone(t *testing.T) {
+	db := setupMoziaPriceBookControllerTest(t)
+	require.NoError(t, db.Create(&model.User{Id: 401, Username: "direct401", Group: "default", Status: common.UserStatusEnabled, AffCode: "U401"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 402, Username: "ka402", Group: "default", Status: common.UserStatusEnabled, AffCode: "U402"}).Error)
+
+	defaultBook, err := model.EnsurePlatformDefaultPriceBook(db)
+	require.NoError(t, err)
+	defaultID := strconv.FormatInt(defaultBook.Id, 10)
+
+	// Validation guards: group_name="*", ("", "*"), and custom_expr on "*" must be rejected.
+	for _, invalid := range []map[string]any{
+		{"group_name": "*", "model_name": "claude-opus-4-7", "mode": "official_discount", "official_discount": 0.5},
+		{"group_name": "", "model_name": "*", "mode": "official_discount", "official_discount": 0.5},
+		{"group_name": "AWS Bedrock", "model_name": "*", "mode": "custom_expr", "currency": "USD", "custom_expr": `tier("bad", p * 2 + c * 8)`},
+	} {
+		rec := performJSONRequest(t, http.MethodPut, "/api/mozia/price-books/items", gin.Params{{Key: "id", Value: defaultID}}, invalid, UpsertMoziaPriceBookItem)
+		assert.Contains(t, rec.Body.String(), `"success":false`)
+	}
+
+	// Configure all 4 precedence levels on platform_default:
+	// P1: (Claude优质, claude-opus-4-7) = 0.40
+	// P2: (Claude优质, *) = 0.35, (Claude优质(支持蒸馏), *) = 0.45, (AWS Bedrock, *) = 0.64
+	// P3: ("", gemini-4-neon) = 0.56
+	// P4: book default = 1.0
+	for _, rule := range []map[string]any{
+		{"group_name": "Claude优质", "model_name": "*", "mode": "official_discount", "official_discount": 0.35},
+		{"group_name": "Claude优质", "model_name": "claude-opus-4-7", "mode": "official_discount", "official_discount": 0.40},
+		{"group_name": "Claude优质(支持蒸馏)", "model_name": "*", "mode": "official_discount", "official_discount": 0.45},
+		{"group_name": "AWS Bedrock", "model_name": "*", "mode": "official_discount", "official_discount": 0.64},
+		{"group_name": "", "model_name": "gemini-4-neon", "mode": "official_discount", "official_discount": 0.56},
+	} {
+		rec := performJSONRequest(t, http.MethodPut, "/api/mozia/price-books/items", gin.Params{{Key: "id", Value: defaultID}}, rule, UpsertMoziaPriceBookItem)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+	}
+
+	assert.InDelta(t, 0.40, model.ResolveMoziaCustomerPricingForGroup(401, "Claude优质", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+	assert.InDelta(t, 0.35, model.ResolveMoziaCustomerPricingForGroup(401, "Claude优质", "claude-sonnet-4-6", "claude-sonnet-4-6").OfficialFactor, 1e-9)
+	assert.InDelta(t, 0.45, model.ResolveMoziaCustomerPricingForGroup(401, "Claude优质(支持蒸馏)", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+	assert.InDelta(t, 0.64, model.ResolveMoziaCustomerPricingForGroup(401, "AWS Bedrock", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+	assert.InDelta(t, 0.56, model.ResolveMoziaCustomerPricingForGroup(401, "Gemini-T3", "gemini-4-neon", "gemini-4-neon").OfficialFactor, 1e-9)
+	assert.InDelta(t, 1.00, model.ResolveMoziaCustomerPricingForGroup(401, "default", "gpt-image-2", "gpt-image-2").OfficialFactor, 1e-9)
+
+	// Group-scoped wildcard UserPriceOverride ("AWS Bedrock", "*") = 0.55 applies ONLY to AWS Bedrock.
+	ovRec := performJSONRequest(t, http.MethodPost, "/api/mozia/user-price-overrides/", nil, map[string]any{
+		"user_id":           401,
+		"group_name":        "AWS Bedrock",
+		"model_name":        "*",
+		"official_discount": 0.55,
+		"source":            "promo_campaign",
+	}, UpsertMoziaUserPriceOverride)
+	require.Contains(t, ovRec.Body.String(), `"success":true`)
+	assert.InDelta(t, 0.55, model.ResolveMoziaCustomerPricingForGroup(401, "AWS Bedrock", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+	assert.InDelta(t, 0.40, model.ResolveMoziaCustomerPricingForGroup(401, "Claude优质", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+	assert.InDelta(t, 0.35, model.ResolveMoziaCustomerPricingForGroup(401, "Claude优质", "claude-sonnet-4-6", "claude-sonnet-4-6").OfficialFactor, 1e-9)
+
+	// Sidebar group display discounts & per-model ApplyCustomerPricingByGroup reflect each group independently.
+	usable := map[string]string{
+		"Claude优质":       "Claude",
+		"Claude优质(支持蒸馏)": "Claude distill",
+		"AWS Bedrock":    "AWS",
+		"default":        "Default",
+	}
+	groupDiscounts := model.ResolveMoziaGroupDisplayDiscounts(401, usable)
+	assert.InDelta(t, 0.35, groupDiscounts["Claude优质"], 1e-9)
+	assert.InDelta(t, 0.45, groupDiscounts["Claude优质(支持蒸馏)"], 1e-9)
+	assert.InDelta(t, 0.55, groupDiscounts["AWS Bedrock"], 1e-9)
+	_, hasDefault := groupDiscounts["default"]
+	assert.False(t, hasDefault)
+
+	catalog := []model.Pricing{{
+		ModelName:   "claude-opus-4-7",
+		EnableGroup: []string{"Claude优质", "Claude优质(支持蒸馏)", "AWS Bedrock"},
+	}}
+	applyCustomerPricing(catalog, map[string]float64{
+		"Claude优质":       1,
+		"Claude优质(支持蒸馏)": 1,
+		"AWS Bedrock":    1,
+	}, 401)
+	assert.InDelta(t, 0.40, catalog[0].GroupRatio["Claude优质"], 1e-9)
+	assert.InDelta(t, 0.45, catalog[0].GroupRatio["Claude优质(支持蒸馏)"], 1e-9)
+	assert.InDelta(t, 0.55, catalog[0].GroupRatio["AWS Bedrock"], 1e-9)
+	assert.InDelta(t, 0.40, catalog[0].GroupDiscountFactors["Claude优质"], 1e-9)
+	assert.InDelta(t, 0.45, catalog[0].GroupDiscountFactors["Claude优质(支持蒸馏)"], 1e-9)
+	assert.InDelta(t, 0.55, catalog[0].GroupDiscountFactors["AWS Bedrock"], 1e-9)
+	assert.Equal(t, "default_price_book", catalog[0].GroupDiscountSources["Claude优质"])
+	assert.Equal(t, "user_override", catalog[0].GroupDiscountSources["AWS Bedrock"])
+	assert.InDelta(t, 0.40, catalog[0].CustomerDiscountFactor, 1e-9)
+
+	// Clone platform_default into KA book and verify all 5 items are copied, plus per-group custom_expr works.
+	cloneRec := performJSONRequest(t, http.MethodPost, "/api/mozia/price-books/clone", gin.Params{{Key: "id", Value: defaultID}}, map[string]any{
+		"code":                      "ka_enterprise",
+		"name":                      "KA Enterprise",
+		"default_official_discount": 0.9,
+		"description":               "Cloned KA book",
+	}, CloneMoziaPriceBook)
+	var cloneResp struct {
+		Success bool                          `json:"success"`
+		Data    model.MoziaPriceBookWithItems `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(cloneRec.Body.Bytes(), &cloneResp))
+	require.True(t, cloneResp.Success)
+	require.Len(t, cloneResp.Data.Items, 5)
+	kaIDStr := strconv.FormatInt(cloneResp.Data.Id, 10)
+
+	// Add a per-group custom_expr on AWS Bedrock only, bind user 402, and verify mixed GroupBillingOverrides.
+	customRec := performJSONRequest(t, http.MethodPut, "/api/mozia/price-books/items", gin.Params{{Key: "id", Value: kaIDStr}}, map[string]any{
+		"group_name":  "AWS Bedrock",
+		"model_name":  "claude-opus-4-7",
+		"mode":        "custom_expr",
+		"currency":    "USD",
+		"custom_expr": `tier("ka_aws", p * 2.5 + c * 12.5)`,
+	}, UpsertMoziaPriceBookItem)
+	require.Contains(t, customRec.Body.String(), `"success":true`)
+	bindRec := performJSONRequest(t, http.MethodPut, "/api/mozia/price-books/bindings", nil, map[string]any{
+		"user_id":       402,
+		"price_book_id": cloneResp.Data.Id,
+	}, UpsertMoziaUserPriceBookBinding)
+	require.Contains(t, bindRec.Body.String(), `"success":true`)
+
+	kaCatalog := []model.Pricing{{
+		ModelName:   "claude-opus-4-7",
+		EnableGroup: []string{"Claude优质", "AWS Bedrock"},
+	}}
+	applyCustomerPricing(kaCatalog, map[string]float64{"Claude优质": 1, "AWS Bedrock": 1}, 402)
+	assert.Equal(t, "price_book", kaCatalog[0].GroupDiscountSources["Claude优质"])
+	assert.Equal(t, "custom_expr", kaCatalog[0].GroupDiscountSources["AWS Bedrock"])
+	assert.Equal(t, `tier("ka_aws", p * 2.5 + c * 12.5)`, kaCatalog[0].GroupBillingOverrides["AWS Bedrock"].BillingExpr)
+	assert.Empty(t, kaCatalog[0].BillingExpr)
+
+	// Deleting one group's rule leaves sibling group rules intact.
+	delRec := performJSONRequest(
+		t,
+		http.MethodDelete,
+		"/api/mozia/price-books/items?group_name="+url.QueryEscape("Claude优质")+"&model_name="+url.QueryEscape("claude-opus-4-7"),
+		gin.Params{{Key: "id", Value: defaultID}},
+		nil,
+		DeleteMoziaPriceBookItem,
+	)
+	require.Contains(t, delRec.Body.String(), `"deleted":true`)
+	// Falls back cleanly to ("Claude优质", "*") = 0.35 while ("AWS Bedrock", "*") stays intact.
+	assert.InDelta(t, 0.35, model.ResolveMoziaCustomerPricingForGroup(401, "Claude优质", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+	assert.InDelta(t, 0.55, model.ResolveMoziaCustomerPricingForGroup(401, "AWS Bedrock", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
+
+	// Deleting group-scoped override requires matching group_name.
+	delOvRec := performJSONRequest(
+		t,
+		http.MethodDelete,
+		"/api/mozia/user-price-overrides/401?group_name="+url.QueryEscape("AWS Bedrock")+"&model_name=*&source=promo_campaign",
+		gin.Params{{Key: "user_id", Value: "401"}},
+		nil,
+		DeleteMoziaUserPriceOverride,
+	)
+	require.Contains(t, delOvRec.Body.String(), `"success":true`)
+	assert.InDelta(t, 0.64, model.ResolveMoziaCustomerPricingForGroup(401, "AWS Bedrock", "claude-opus-4-7", "claude-opus-4-7").OfficialFactor, 1e-9)
 }

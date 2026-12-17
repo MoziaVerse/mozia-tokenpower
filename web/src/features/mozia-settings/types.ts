@@ -21,6 +21,7 @@ export type MoziaPriceBookItemMode = 'official_discount' | 'custom_expr'
 export type MoziaPriceBookItem = {
   id: number
   price_book_id: number
+  group_name: string
   model_name: string
   mode: MoziaPriceBookItemMode
   official_discount: number
@@ -56,6 +57,7 @@ export type MoziaPriceBookPayload = {
 }
 
 export type MoziaPriceBookItemPayload = {
+  group_name: string
   model_name: string
   mode: MoziaPriceBookItemMode
   official_discount: number
@@ -85,6 +87,7 @@ export type MoziaUserPriceBookBindingPayload = {
 export type MoziaUserPriceOverride = {
   id: number
   user_id: number
+  group_name: string
   model_name: string
   source: string
   official_discount: number
@@ -97,6 +100,7 @@ export type MoziaUserPriceOverride = {
 
 export type MoziaUserPriceOverridePayload = {
   user_id: number
+  group_name: string
   model_name: string
   source: string
   official_discount: number

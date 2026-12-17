@@ -867,7 +867,8 @@ describe('model cards', () => {
 
     const { unmount } = render(<ModelCard model={model} onClick={vi.fn()} />)
     expect(screen.getByText('65% off')).toBeInTheDocument()
-    expect(screen.getByText('Personal discount')).toBeInTheDocument()
+    expect(screen.queryByText('Personal discount')).not.toBeInTheDocument()
+    expect(screen.queryByText('Price book')).not.toBeInTheDocument()
     expect(screen.getByText('$3.5')).toBeInTheDocument()
     expect(screen.getByText('$10')).toHaveClass('line-through')
     expect(screen.getByText('$17.5')).toBeInTheDocument()
@@ -876,6 +877,7 @@ describe('model cards', () => {
 
     const cellRender = render(<ModelPriceCell model={model} />)
     expect(screen.getByText('65% off')).toBeInTheDocument()
+    expect(screen.queryByText('Price book')).not.toBeInTheDocument()
     expect(screen.getByText('3.5')).toBeInTheDocument()
     expect(screen.getByText('10')).toHaveClass('line-through')
     cellRender.unmount()
@@ -899,5 +901,115 @@ describe('model cards', () => {
     expect(screen.getAllByText('$3.5').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('$10')[0]).toHaveClass('line-through')
     expect(screen.getAllByText('65% off').length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByText('Price book')).not.toBeInTheDocument()
+    expect(screen.queryByText('Personal discount')).not.toBeInTheDocument()
+  })
+
+  it('shows per-group discounts in cards when filtering and in ModelDetails Pricing by Group without price book labels', () => {
+    const model = pricingModel({
+      model_name: 'claude-opus-4-7',
+      model_ratio: 5,
+      completion_ratio: 5,
+      enable_groups: ['Claude优质', 'Claude优质(支持蒸馏)', 'AWS Bedrock'],
+      group_ratio: {
+        Claude优质: 0.35,
+        'Claude优质(支持蒸馏)': 0.45,
+        'AWS Bedrock': 0.58,
+      },
+      group_discount_factors: {
+        Claude优质: 0.35,
+        'Claude优质(支持蒸馏)': 0.45,
+        'AWS Bedrock': 0.58,
+      },
+      group_discount_sources: {
+        Claude优质: 'price_book',
+        'Claude优质(支持蒸馏)': 'default_price_book',
+        'AWS Bedrock': 'user_override',
+      },
+      customer_discount_factor: 0.35,
+      customer_discount_source: 'price_book',
+    })
+
+    const allGroupsCard = render(<ModelCard model={model} onClick={vi.fn()} />)
+    expect(screen.getByText('From 65% off')).toBeInTheDocument()
+    expect(screen.queryByText('Price book')).not.toBeInTheDocument()
+    expect(screen.getByText('$3.5')).toBeInTheDocument()
+    expect(screen.getByText('$10')).toHaveClass('line-through')
+    allGroupsCard.unmount()
+
+    const awsCard = render(
+      <ModelCard model={model} selectedGroup='AWS Bedrock' onClick={vi.fn()} />
+    )
+    expect(screen.getByText('42% off')).toBeInTheDocument()
+    expect(screen.queryByText('Personal discount')).not.toBeInTheDocument()
+    expect(screen.queryByText('Price book')).not.toBeInTheDocument()
+    expect(screen.getByText('$5.8')).toBeInTheDocument()
+    expect(screen.getByText('$10')).toHaveClass('line-through')
+    awsCard.unmount()
+
+    const customExprModel = pricingModel({
+      model_name: 'claude-opus-4-7',
+      model_ratio: 5,
+      completion_ratio: 5,
+      cache_ratio: 0.1,
+      enable_groups: ['Claude优质', 'AWS Bedrock'],
+      group_ratio: {
+        Claude优质: 0.3,
+        'AWS Bedrock': 1,
+      },
+      group_discount_factors: {
+        Claude优质: 0.3,
+      },
+      group_discount_sources: {
+        Claude优质: 'price_book',
+        'AWS Bedrock': 'custom_expr',
+      },
+      group_billing_overrides: {
+        'AWS Bedrock': {
+          billing_expr: 'tier("ka_aws_contract", p * 2.4 + c * 12 + cr * 0.24)',
+          factor: 1,
+        },
+      },
+    })
+    const cachedCell = render(
+      <CachedPriceCell
+        model={customExprModel}
+        options={{ tokenUnit: 'M', selectedGroup: 'AWS Bedrock' }}
+      />
+    )
+    expect(screen.getByText('$0.24')).toBeInTheDocument()
+    cachedCell.unmount()
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelDetailsContent
+          model={model}
+          groupRatio={model.group_ratio ?? {}}
+          rawGroupRatio={{
+            Claude优质: 1,
+            'Claude优质(支持蒸馏)': 1,
+            'AWS Bedrock': 1,
+          }}
+          usableGroup={{
+            Claude优质: { desc: 'Claude', ratio: 1 },
+            'Claude优质(支持蒸馏)': { desc: 'Distill', ratio: 1 },
+            'AWS Bedrock': { desc: 'AWS', ratio: 1 },
+          }}
+          endpointMap={{}}
+          autoGroups={[]}
+          priceRate={1}
+          usdExchangeRate={1}
+          tokenUnit='M'
+        />
+      </QueryClientProvider>
+    )
+    expect(screen.getByText('Pricing by Group')).toBeInTheDocument()
+    expect(screen.getAllByText('65% off').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('55% off')).toBeInTheDocument()
+    expect(screen.getByText('42% off')).toBeInTheDocument()
+    expect(screen.queryByText('Price book')).not.toBeInTheDocument()
+    expect(screen.queryByText('Personal discount')).not.toBeInTheDocument()
+    expect(screen.getByText('$4.5')).toBeInTheDocument()
+    expect(screen.getByText('$5.8')).toBeInTheDocument()
   })
 })

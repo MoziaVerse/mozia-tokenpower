@@ -12,6 +12,7 @@ func registerMoziaPricingRoutes(api *gin.RouterGroup) {
 	group := api.Group("/mozia", middleware.AdminAuth())
 	handlePermissionRoute(group, http.MethodGet, "/price-books/", authz.ModelPricingRead, controller.GetMoziaPriceBooks)
 	handlePermissionRoute(group, http.MethodPost, "/price-books/", authz.ModelPricingWrite, controller.CreateMoziaPriceBook)
+	handlePermissionRoute(group, http.MethodPost, "/price-books/:id/clone", authz.ModelPricingWrite, controller.CloneMoziaPriceBook)
 	handlePermissionRoute(group, http.MethodPut, "/price-books/:id", authz.ModelPricingWrite, controller.UpdateMoziaPriceBook)
 	handlePermissionRoute(group, http.MethodDelete, "/price-books/:id", authz.ModelPricingWrite, controller.DeleteMoziaPriceBook)
 	handlePermissionRoute(group, http.MethodPut, "/price-books/:id/items", authz.ModelPricingWrite, controller.UpsertMoziaPriceBookItem)

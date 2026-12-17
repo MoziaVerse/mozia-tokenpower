@@ -18,8 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
 
-import type { PricingModel } from '../types'
-import { getDisplayGroupRatio } from './model-helpers'
+import type { CustomerDiscountSource, PricingModel } from '../types'
+import {
+  getConfiguredGroupRatio,
+  getDisplayGroupRatio,
+  getEffectiveDisplayGroup,
+} from './model-helpers'
 
 const DISCOUNT_EPSILON = 1e-9
 
@@ -36,22 +40,78 @@ export function isDiscountFactor(factor: number | undefined): factor is number {
   )
 }
 
-export function hasCustomerDiscount(model: PricingModel): boolean {
-  return isDiscountFactor(model.customer_discount_factor)
+export function getEffectiveCustomerDiscountFactor(
+  model: PricingModel,
+  selectedGroup?: string
+): number | undefined {
+  const activeGroup = getEffectiveDisplayGroup(model, selectedGroup)
+  if (activeGroup && model.group_discount_factors) {
+    return model.group_discount_factors[activeGroup]
+  }
+  if (model.group_discount_factors) {
+    return undefined
+  }
+  return model.customer_discount_factor
+}
+
+export function getEffectiveCustomerDiscountSource(
+  model: PricingModel,
+  selectedGroup?: string
+): CustomerDiscountSource | undefined {
+  const activeGroup = getEffectiveDisplayGroup(model, selectedGroup)
+  if (activeGroup && model.group_discount_sources) {
+    return model.group_discount_sources[activeGroup]
+  }
+  if (model.group_discount_sources) {
+    return undefined
+  }
+  return model.customer_discount_source
+}
+
+export function hasVaryingGroupDiscounts(model: PricingModel): boolean {
+  const groups = Array.isArray(model.enable_groups) ? model.enable_groups : []
+  if (groups.length <= 1) return false
+  const groupRatio = model.group_ratio || {}
+  const firstRatio = getConfiguredGroupRatio(groupRatio, groups[0])
+  for (let i = 1; i < groups.length; i++) {
+    const ratio = getConfiguredGroupRatio(groupRatio, groups[i])
+    if (Math.abs(ratio - firstRatio) > DISCOUNT_EPSILON) {
+      return true
+    }
+  }
+  if (model.group_billing_overrides) {
+    const overrideCount = groups.filter((g) =>
+      Boolean(model.group_billing_overrides?.[g]?.billing_expr)
+    ).length
+    if (overrideCount > 0 && overrideCount < groups.length) {
+      return true
+    }
+  }
+  return false
+}
+
+export function hasCustomerDiscount(
+  model: PricingModel,
+  selectedGroup?: string
+): boolean {
+  return isDiscountFactor(
+    getEffectiveCustomerDiscountFactor(model, selectedGroup)
+  )
 }
 
 export function getOriginalDisplayGroupRatio(
   model: PricingModel,
   selectedGroup?: string
 ): number | null {
-  if (!isDiscountFactor(model.customer_discount_factor)) {
+  const factor = getEffectiveCustomerDiscountFactor(model, selectedGroup)
+  if (!isDiscountFactor(factor)) {
     return null
   }
   const effectiveRatio = getDisplayGroupRatio(model, selectedGroup)
   if (!Number.isFinite(effectiveRatio) || effectiveRatio <= 0) {
     return null
   }
-  return effectiveRatio / model.customer_discount_factor
+  return effectiveRatio / factor
 }
 
 export function formatDiscountTag(
@@ -66,21 +126,6 @@ export function formatDiscountTag(
   }
   const percent = formatCleanNumber((1 - factor) * 100)
   return t('{{percent}}% off', { percent })
-}
-
-export function getDiscountSourceLabelKey(
-  source: PricingModel['customer_discount_source']
-): string | null {
-  switch (source) {
-    case 'user_override':
-      return 'Personal discount'
-    case 'price_book':
-      return 'Price book'
-    case 'custom_expr':
-      return 'Contract price'
-    default:
-      return null
-  }
 }
 
 export function formatRatioMultiplier(ratio: number): string {

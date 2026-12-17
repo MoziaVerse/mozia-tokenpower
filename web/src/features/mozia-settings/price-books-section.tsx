@@ -34,6 +34,7 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyState } from '@/components/empty-state'
+import { GroupBadge } from '@/components/group-badge'
 import { SectionPageLayout } from '@/components/layout/components/section-page-layout'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -73,11 +74,13 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
+  cloneMoziaPriceBook,
   createMoziaPriceBook,
   deleteMoziaPriceBook,
   deleteMoziaPriceBookItem,
   deleteMoziaUserPriceBookBinding,
   deleteMoziaUserPriceOverride,
+  getMoziaGroups,
   getMoziaOfficialPricingSnapshot,
   getMoziaBindingOptions,
   getMoziaPriceBooks,
@@ -97,6 +100,7 @@ import {
   UserPriceOverrideDialog,
 } from './components/price-book-dialogs'
 import {
+  PRICE_BOOK_WILDCARD_MODEL,
   formatOfficialDiscountPercentage,
   formatOfficialDiscountSavingsPercentage,
   getOverrideExpiryStatus,
@@ -121,6 +125,7 @@ const priceBindingsQueryKey = ['mozia', 'price-book-bindings'] as const
 const priceOverridesQueryKey = ['mozia', 'user-price-overrides'] as const
 const officialPricingQueryKey = ['mozia', 'official-pricing-snapshot'] as const
 const publicCatalogQueryKey = ['mozia', 'public-model-catalog'] as const
+const groupsQueryKey = ['mozia', 'groups'] as const
 
 function toLocalDateTimeInput(unixSeconds: number): string {
   if (!unixSeconds || unixSeconds <= 0) return ''
@@ -177,6 +182,7 @@ export function MoziaPriceBooksSection() {
 
   const [bookDialogOpen, setBookDialogOpen] = useState(false)
   const [editingBook, setEditingBook] = useState<MoziaPriceBook | null>(null)
+  const [cloningBook, setCloningBook] = useState<MoziaPriceBook | null>(null)
   const [deletingBook, setDeletingBook] = useState<MoziaPriceBook | null>(null)
 
   const [itemDialogOpen, setItemDialogOpen] = useState(false)
@@ -221,6 +227,11 @@ export function MoziaPriceBooksSection() {
   const publicCatalogQuery = useQuery({
     queryKey: publicCatalogQueryKey,
     queryFn: getMoziaPublicModelCatalog,
+    staleTime: 60_000,
+  })
+  const groupsQuery = useQuery({
+    queryKey: groupsQueryKey,
+    queryFn: getMoziaGroups,
     staleTime: 60_000,
   })
   const optionsQuery = useQuery({
@@ -272,6 +283,29 @@ export function MoziaPriceBooksSection() {
       return a.id - b.id
     })
   }, [booksQuery.data])
+
+  const availableGroups = useMemo(() => {
+    const set = new Set<string>()
+    for (const g of groupsQuery.data ?? []) {
+      const trimmed = g.trim()
+      if (trimmed) set.add(trimmed)
+    }
+    for (const model of publicCatalogQuery.data ?? []) {
+      for (const g of model.enable_groups ?? []) {
+        const trimmed = g.trim()
+        if (trimmed && trimmed !== 'all') set.add(trimmed)
+      }
+    }
+    for (const book of books) {
+      for (const item of book.items) {
+        if (item.group_name) set.add(item.group_name)
+      }
+    }
+    for (const ov of overridesQuery.data ?? []) {
+      if (ov.group_name) set.add(ov.group_name)
+    }
+    return [...set].sort((a, b) => a.localeCompare(b))
+  }, [books, groupsQuery.data, overridesQuery.data, publicCatalogQuery.data])
 
   const bindingBooks = canReadBooks
     ? books.filter((book) => book.enabled)
@@ -347,6 +381,7 @@ export function MoziaPriceBooksSection() {
       return (
         String(item.user_id).includes(term) ||
         item.username.toLowerCase().includes(term) ||
+        (item.group_name || '').toLowerCase().includes(term) ||
         item.model_name.toLowerCase().includes(term) ||
         normalizedSource.toLowerCase().includes(term) ||
         item.note.toLowerCase().includes(term)
@@ -362,6 +397,9 @@ export function MoziaPriceBooksSection() {
 
   const saveBookMutation = useMutation({
     mutationFn: async (values: PriceBookFormValues) => {
+      if (cloningBook) {
+        return cloneMoziaPriceBook(cloningBook.id, values)
+      }
       if (editingBook) {
         return updateMoziaPriceBook(editingBook.id, values)
       }
@@ -372,7 +410,10 @@ export function MoziaPriceBooksSection() {
       setSelectedBookId(saved.id)
       setBookDialogOpen(false)
       setEditingBook(null)
-      toast.success(t('Price book saved'))
+      setCloningBook(null)
+      toast.success(
+        cloningBook ? t('Price book cloned') : t('Price book saved')
+      )
     },
     onError: (err) => handleServerError(err),
   })
@@ -392,6 +433,7 @@ export function MoziaPriceBooksSection() {
     mutationFn: async (values: PriceBookItemFormValues) => {
       if (!selectedBook) throw new Error('No price book selected')
       return saveMoziaPriceBookItem(selectedBook.id, {
+        group_name: values.group_name,
         model_name: values.model_name,
         mode: values.mode,
         official_discount: values.official_discount,
@@ -412,7 +454,11 @@ export function MoziaPriceBooksSection() {
 
   const deleteItemMutation = useMutation({
     mutationFn: async (item: MoziaPriceBookItem) =>
-      deleteMoziaPriceBookItem(item.price_book_id, item.model_name),
+      deleteMoziaPriceBookItem(
+        item.price_book_id,
+        item.model_name,
+        item.group_name ?? ''
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: priceBooksQueryKey })
       setDeletingItem(null)
@@ -449,6 +495,7 @@ export function MoziaPriceBooksSection() {
     mutationFn: (values: UserPriceOverrideFormValues) =>
       saveMoziaUserPriceOverride({
         user_id: values.user_id,
+        group_name: values.group_name,
         model_name: values.model_name,
         official_discount: values.official_discount,
         source: values.source,
@@ -493,24 +540,34 @@ export function MoziaPriceBooksSection() {
     bindingsQuery.isFetching ||
     overridesQuery.isFetching
 
-  const bookDefaults: PriceBookFormValues = editingBook
-    ? {
-        code: editingBook.code,
-        name: editingBook.name,
-        default_official_discount: editingBook.default_official_discount,
-        description: editingBook.description,
-        enabled: editingBook.enabled,
-      }
-    : {
-        code: '',
-        name: '',
-        default_official_discount: 0.9,
-        description: '',
-        enabled: true,
-      }
+  let bookDefaults: PriceBookFormValues = {
+    code: '',
+    name: '',
+    default_official_discount: 0.9,
+    description: '',
+    enabled: true,
+  }
+  if (cloningBook) {
+    bookDefaults = {
+      code: `${cloningBook.code}_copy`,
+      name: `${cloningBook.name} (${t('Copy')})`,
+      default_official_discount: cloningBook.default_official_discount,
+      description: cloningBook.description,
+      enabled: true,
+    }
+  } else if (editingBook) {
+    bookDefaults = {
+      code: editingBook.code,
+      name: editingBook.name,
+      default_official_discount: editingBook.default_official_discount,
+      description: editingBook.description,
+      enabled: editingBook.enabled,
+    }
+  }
 
   const itemDefaults: PriceBookItemFormValues = editingItem
     ? {
+        group_name: editingItem.group_name ?? '',
         model_name: editingItem.model_name,
         mode: editingItem.mode,
         official_discount:
@@ -522,6 +579,7 @@ export function MoziaPriceBooksSection() {
         note: editingItem.note,
       }
     : {
+        group_name: '',
         model_name: prefillItemModel,
         mode: 'official_discount',
         official_discount: selectedBook?.default_official_discount ?? 0.85,
@@ -548,6 +606,7 @@ export function MoziaPriceBooksSection() {
   const overrideDefaults: UserPriceOverrideFormValues = editingOverride
     ? {
         user_id: editingOverride.user_id,
+        group_name: editingOverride.group_name ?? '',
         model_name: editingOverride.model_name,
         official_discount: editingOverride.official_discount,
         source: editingOverride.source,
@@ -556,6 +615,7 @@ export function MoziaPriceBooksSection() {
       }
     : {
         user_id: 0,
+        group_name: '',
         model_name: '',
         official_discount: 0.8,
         source: 'manual',
@@ -579,6 +639,7 @@ export function MoziaPriceBooksSection() {
           size='sm'
           onClick={() => {
             setEditingBook(null)
+            setCloningBook(null)
             setBookDialogOpen(true)
           }}
         >
@@ -843,6 +904,7 @@ export function MoziaPriceBooksSection() {
           <TableHeader>
             <TableRow className='bg-muted/40 hover:bg-muted/40'>
               <TableHead>{t('Customer')}</TableHead>
+              <TableHead>{t('Group')}</TableHead>
               <TableHead>{t('Model')}</TableHead>
               <TableHead>{t('Official Discount')}</TableHead>
               <TableHead>{t('Source')}</TableHead>
@@ -866,8 +928,32 @@ export function MoziaPriceBooksSection() {
                       </Badge>
                     </div>
                   </TableCell>
+                  <TableCell>
+                    {ov.group_name ? (
+                      <GroupBadge group={ov.group_name} size='sm' />
+                    ) : (
+                      <Badge
+                        variant='outline'
+                        className='text-muted-foreground text-[11px] font-normal'
+                      >
+                        {t('All groups')}
+                      </Badge>
+                    )}
+                  </TableCell>
                   <TableCell className='font-mono text-xs font-medium'>
-                    {ov.model_name}
+                    {ov.model_name === PRICE_BOOK_WILDCARD_MODEL ? (
+                      <div className='flex items-center gap-1.5 font-sans'>
+                        <Badge
+                          variant='secondary'
+                          className='font-mono text-xs'
+                        >
+                          *
+                        </Badge>
+                        <span>{t('All models in scope')}</span>
+                      </div>
+                    ) : (
+                      ov.model_name
+                    )}
                   </TableCell>
                   <TableCell>
                     <div className='flex flex-wrap items-center gap-1.5'>
@@ -1023,6 +1109,7 @@ export function MoziaPriceBooksSection() {
                           variant='outline'
                           onClick={() => {
                             setEditingBook(null)
+                            setCloningBook(null)
                             setBookDialogOpen(true)
                           }}
                         >
@@ -1120,7 +1207,13 @@ export function MoziaPriceBooksSection() {
                     catalogModels={catalogModels}
                     officialPricingMap={officialPricingMap}
                     onEditBook={(book) => {
+                      setCloningBook(null)
                       setEditingBook(book)
+                      setBookDialogOpen(true)
+                    }}
+                    onCloneBook={(book) => {
+                      setEditingBook(null)
+                      setCloningBook(book)
                       setBookDialogOpen(true)
                     }}
                     onDeleteBook={(book) => setDeletingBook(book)}
@@ -1360,11 +1453,18 @@ export function MoziaPriceBooksSection() {
 
       <PriceBookDialog
         open={bookDialogOpen}
-        editing={editingBook !== null}
-        isDefaultBook={Boolean(editingBook?.is_default)}
+        editing={editingBook !== null && cloningBook === null}
+        cloningFromName={cloningBook?.name}
+        isDefaultBook={Boolean(editingBook?.is_default) && cloningBook === null}
         pending={saveBookMutation.isPending}
         defaultValues={bookDefaults}
-        onOpenChange={setBookDialogOpen}
+        onOpenChange={(open) => {
+          setBookDialogOpen(open)
+          if (!open) {
+            setEditingBook(null)
+            setCloningBook(null)
+          }
+        }}
         onSubmit={async (values) => {
           await saveBookMutation.mutateAsync(values)
         }}
@@ -1375,6 +1475,7 @@ export function MoziaPriceBooksSection() {
         editing={editingItem !== null}
         pending={saveItemMutation.isPending}
         bookName={selectedBook?.name}
+        groups={availableGroups}
         models={catalogModels}
         officialPricingMap={officialPricingMap}
         defaultValues={itemDefaults}
@@ -1408,6 +1509,7 @@ export function MoziaPriceBooksSection() {
         editing={editingOverride !== null}
         initialUsername={editingOverride?.username}
         pending={saveOverrideMutation.isPending}
+        groups={availableGroups}
         models={catalogModels}
         officialPricingMap={officialPricingMap}
         defaultValues={overrideDefaults}

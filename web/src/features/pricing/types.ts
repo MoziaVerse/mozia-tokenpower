@@ -55,6 +55,18 @@ export type BillingPluginVariant = {
   billing_usage_examples?: BillingUsageExample[]
 }
 
+export type CustomerDiscountSource =
+  | 'default_price_book'
+  | 'price_book'
+  | 'user_override'
+  | 'custom_expr'
+
+export type PricingGroupBillingOverride = {
+  billing_expr?: string
+  factor?: number
+  compare_whole_request?: boolean
+}
+
 export type PricingModel = {
   billing_plugin_variants?: BillingPluginVariant[]
   id: number
@@ -79,13 +91,12 @@ export type PricingModel = {
   supported_endpoint_types?: string[]
   key?: string
   group_ratio?: Record<string, number>
+  group_discount_factors?: Record<string, number>
+  group_discount_sources?: Record<string, CustomerDiscountSource>
+  group_billing_overrides?: Record<string, PricingGroupBillingOverride>
   compare_whole_request?: boolean
   customer_discount_factor?: number
-  customer_discount_source?:
-    | 'default_price_book'
-    | 'price_book'
-    | 'user_override'
-    | 'custom_expr'
+  customer_discount_source?: CustomerDiscountSource
   /** Billing mode (e.g. "tiered_expr") used to flag dynamic pricing */
   billing_mode?: string
   /** Raw expression describing dynamic / tiered billing */
@@ -129,14 +140,13 @@ export type ModelCapability =
   | 'embeddings'
 
 export type CustomerPricingOverrideSummary = {
+  group_name?: string
   model_name: string
   official_discount: number
   expires_at?: number
 }
 
 export type CustomerPricingSummary = {
-  price_book_name?: string
-  is_default_price_book: boolean
   default_official_discount?: number
   active_overrides?: CustomerPricingOverrideSummary[]
 }
@@ -147,6 +157,7 @@ export type PricingData = {
   data: PricingModel[]
   vendors: PricingVendor[]
   group_ratio: Record<string, number>
+  group_discount_factors?: Record<string, number>
   usable_group: Record<string, { desc: string; ratio: number }>
   supported_endpoint: Record<string, string>
   auto_groups: string[]

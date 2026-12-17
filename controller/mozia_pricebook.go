@@ -104,6 +104,51 @@ func UpdateMoziaPriceBook(c *gin.Context) {
 	common.ApiSuccess(c, updated)
 }
 
+func CloneMoziaPriceBook(c *gin.Context) {
+	sourceID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || sourceID <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	var request struct {
+		Code                    string  `json:"code"`
+		Name                    string  `json:"name"`
+		DefaultOfficialDiscount float64 `json:"default_official_discount"`
+		Description             string  `json:"description"`
+		Enabled                 *bool   `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	enabled := true
+	if request.Enabled != nil {
+		enabled = *request.Enabled
+	}
+	cloned, err := model.CloneMoziaPriceBook(sourceID, model.MoziaPriceBook{
+		Code:                    request.Code,
+		Name:                    request.Name,
+		Kind:                    model.MoziaPriceBookKindPlatformDirect,
+		DefaultOfficialDiscount: request.DefaultOfficialDiscount,
+		Description:             request.Description,
+		Enabled:                 enabled,
+	})
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	recordManageAudit(c, "mozia.price_book.clone", map[string]any{
+		"source_price_book_id":      sourceID,
+		"price_book_id":             cloned.Id,
+		"code":                      cloned.Code,
+		"name":                      cloned.Name,
+		"default_official_discount": cloned.DefaultOfficialDiscount,
+		"cloned_items":              len(cloned.Items),
+		"enabled":                   cloned.Enabled,
+	})
+	common.ApiSuccess(c, cloned)
+}
+
 func DeleteMoziaPriceBook(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -138,6 +183,7 @@ func UpsertMoziaPriceBookItem(c *gin.Context) {
 	}
 	recordManageAudit(c, "mozia.price_book.item_upsert", map[string]any{
 		"price_book_id":     id,
+		"group_name":        saved.GroupName,
 		"model_name":        saved.ModelName,
 		"mode":              saved.Mode,
 		"official_discount": saved.OfficialDiscount,
@@ -152,18 +198,20 @@ func DeleteMoziaPriceBookItem(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	groupName := strings.TrimSpace(c.Query("group_name"))
 	modelName := strings.TrimSpace(c.Query("model_name"))
 	if modelName == "" {
 		common.ApiErrorMsg(c, "model_name is required")
 		return
 	}
-	deleted, err := model.DeleteMoziaPriceBookItem(id, modelName)
+	deleted, err := model.DeleteMoziaPriceBookItem(id, groupName, modelName)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	recordManageAudit(c, "mozia.price_book.item_delete", map[string]any{
 		"price_book_id": id,
+		"group_name":    groupName,
 		"model_name":    modelName,
 		"deleted":       deleted,
 	})
@@ -259,6 +307,7 @@ func UpsertMoziaUserPriceOverride(c *gin.Context) {
 		return
 	}
 	recordManageAuditFor(c, saved.UserId, "mozia.user_price_override.upsert", map[string]any{
+		"group_name":        saved.GroupName,
 		"model_name":        saved.ModelName,
 		"official_discount": saved.OfficialDiscount,
 		"source":            saved.Source,
@@ -273,6 +322,7 @@ func DeleteMoziaUserPriceOverride(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	groupName := strings.TrimSpace(c.Query("group_name"))
 	modelName := strings.TrimSpace(c.Query("model_name"))
 	if modelName == "" {
 		modelName = strings.TrimSpace(c.Query("model"))
@@ -282,7 +332,7 @@ func DeleteMoziaUserPriceOverride(c *gin.Context) {
 		return
 	}
 	source := strings.ToLower(strings.TrimSpace(c.Query("source")))
-	if err := model.DeleteMoziaUserPriceOverride(userId, modelName, source); err != nil {
+	if err := model.DeleteMoziaUserPriceOverride(userId, groupName, modelName, source); err != nil {
 		if errors.Is(err, model.ErrMoziaPriceOverrideNotFound) {
 			common.ApiErrorMsg(c, err.Error())
 			return
@@ -291,6 +341,7 @@ func DeleteMoziaUserPriceOverride(c *gin.Context) {
 		return
 	}
 	recordManageAuditFor(c, userId, "mozia.user_price_override.delete", map[string]any{
+		"group_name": groupName,
 		"model_name": modelName,
 		"source":     source,
 	})

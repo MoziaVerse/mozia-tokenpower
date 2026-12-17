@@ -266,7 +266,12 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 	exprScale := billing_setting.GetExprBaseUnitScaleForModel(exprTargetModel, exprStr)
 	baseExpr, baseScale, baseExists, baseOverridden := exprStr, exprScale, exists, overridden
-	resolvedCustomer := model.ResolveMoziaCustomerPricing(info.UserId, modelName, modelName)
+	if autoGroup, ok := c.Get("auto_group"); ok {
+		if groupName, ok := autoGroup.(string); ok && groupName != "" {
+			info.UsingGroup = groupName
+		}
+	}
+	resolvedCustomer := model.ResolveMoziaCustomerPricingForGroup(info.UserId, info.UsingGroup, modelName, modelName)
 	customTask := resolvedCustomer.Mode == model.MoziaPriceBookItemModeCustomExpr && billingexpr.UsedVars(resolvedCustomer.CustomExpr)["u"]
 	if customTask {
 		exprStr = resolvedCustomer.CustomExpr

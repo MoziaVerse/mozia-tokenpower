@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
+  Copy,
   Pencil,
   Plus,
   RotateCcw,
@@ -29,10 +30,19 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
+import { GroupBadge } from '@/components/group-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import {
   Table,
   TableBody,
@@ -43,6 +53,7 @@ import {
 } from '@/components/ui/table'
 
 import {
+  PRICE_BOOK_WILDCARD_MODEL,
   formatOfficialDiscountPercentage,
   formatOfficialDiscountSavingsPercentage,
 } from '../lib/price-book-schema'
@@ -57,6 +68,8 @@ type CatalogViewScope = 'all_official' | 'overrides_only'
 type RuleFilterMode = 'all' | 'official_discount' | 'custom_expr' | 'inherited'
 
 type MergedBookModelRow = {
+  key: string
+  group_name: string
   model_name: string
   vendor_name?: string
   official?: MoziaOfficialPricingEntry
@@ -70,11 +83,27 @@ type PriceBookCatalogPanelProps = {
   catalogModels: readonly MoziaCatalogModelOption[]
   officialPricingMap: Record<string, MoziaOfficialPricingEntry>
   onEditBook: (book: MoziaPriceBook) => void
+  onCloneBook: (book: MoziaPriceBook) => void
   onDeleteBook: (book: MoziaPriceBook) => void
   onAddRule: (prefillModelName?: string) => void
   onEditRule: (rule: MoziaPriceBookItem) => void
   onDeleteRule: (rule: MoziaPriceBookItem) => void
   onJumpToBindings: (priceBookId: number) => void
+}
+
+function compareBookRules(
+  a: MoziaPriceBookItem,
+  b: MoziaPriceBookItem
+): number {
+  const aWildcard = a.model_name === PRICE_BOOK_WILDCARD_MODEL
+  const bWildcard = b.model_name === PRICE_BOOK_WILDCARD_MODEL
+  if (aWildcard !== bWildcard) return aWildcard ? -1 : 1
+  const aHasGroup = Boolean(a.group_name)
+  const bHasGroup = Boolean(b.group_name)
+  if (aHasGroup !== bHasGroup) return aHasGroup ? -1 : 1
+  const groupCmp = (a.group_name || '').localeCompare(b.group_name || '')
+  if (groupCmp !== 0) return groupCmp
+  return a.model_name.localeCompare(b.model_name)
 }
 
 export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
@@ -85,17 +114,21 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
   )
   const [searchQuery, setSearchQuery] = useState('')
   const [modeFilter, setModeFilter] = useState<RuleFilterMode>('all')
+  const [groupFilter, setGroupFilter] = useState<string>('all')
 
   const activeViewScope: CatalogViewScope = hasOfficialCatalog
     ? viewScope
     : 'overrides_only'
 
-  const mergedRows = useMemo<MergedBookModelRow[]>(() => {
-    const ruleByModel = new Map<string, MoziaPriceBookItem>()
+  const ruleGroups = useMemo(() => {
+    const set = new Set<string>()
     for (const item of props.book.items) {
-      ruleByModel.set(item.model_name, item)
+      if (item.group_name) set.add(item.group_name)
     }
+    return [...set].sort()
+  }, [props.book.items])
 
+  const mergedRows = useMemo<MergedBookModelRow[]>(() => {
     const vendorByModel = new Map<string, string>()
     for (const model of props.catalogModels) {
       if (model.vendor_name) {
@@ -103,33 +136,48 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
       }
     }
 
+    const sortedRules = [...props.book.items].sort(compareBookRules)
+    const ruleRows: MergedBookModelRow[] = sortedRules.map((rule) => ({
+      key: `${rule.group_name || ''}::${rule.model_name}`,
+      group_name: rule.group_name || '',
+      model_name: rule.model_name,
+      vendor_name:
+        rule.model_name === PRICE_BOOK_WILDCARD_MODEL
+          ? undefined
+          : vendorByModel.get(rule.model_name),
+      official:
+        rule.model_name === PRICE_BOOK_WILDCARD_MODEL
+          ? undefined
+          : props.officialPricingMap[rule.model_name],
+      rule,
+    }))
+
     if (activeViewScope === 'overrides_only') {
-      return props.book.items.map((rule) => ({
-        model_name: rule.model_name,
-        vendor_name: vendorByModel.get(rule.model_name),
-        official: props.officialPricingMap[rule.model_name],
-        rule,
-      }))
+      return ruleRows
     }
 
-    const allModelNames = new Set<string>([
-      ...Object.keys(props.officialPricingMap),
-      ...props.book.items.map((item) => item.model_name),
-    ])
+    const modelsWithGlobalRule = new Set<string>()
+    for (const item of props.book.items) {
+      if (!item.group_name) {
+        modelsWithGlobalRule.add(item.model_name)
+      }
+    }
 
-    return [...allModelNames]
-      .sort((a, b) => {
-        const hasRuleA = ruleByModel.has(a) ? 1 : 0
-        const hasRuleB = ruleByModel.has(b) ? 1 : 0
-        if (hasRuleA !== hasRuleB) return hasRuleB - hasRuleA
-        return a.localeCompare(b)
-      })
+    const inheritedRows: MergedBookModelRow[] = Object.keys(
+      props.officialPricingMap
+    )
+      .filter((modelName) => !modelsWithGlobalRule.has(modelName))
+      .sort((a, b) => a.localeCompare(b))
       .map((modelName) => ({
+        key: `::${modelName}`,
+        group_name: '',
         model_name: modelName,
         vendor_name: vendorByModel.get(modelName),
         official: props.officialPricingMap[modelName],
-        rule: ruleByModel.get(modelName) ?? null,
+        rule: null,
       }))
+
+    return [...ruleRows, ...inheritedRows]
   }, [
     activeViewScope,
     props.book.items,
@@ -137,9 +185,26 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
     props.officialPricingMap,
   ])
 
+  const effectiveGroupFilter =
+    groupFilter === 'all' ||
+    groupFilter === '__global__' ||
+    ruleGroups.includes(groupFilter)
+      ? groupFilter
+      : 'all'
+
   const filteredRows = useMemo(() => {
     const term = searchQuery.trim().toLowerCase()
     return mergedRows.filter((row) => {
+      if (effectiveGroupFilter === '__global__' && row.group_name !== '') {
+        return false
+      }
+      if (
+        effectiveGroupFilter !== 'all' &&
+        effectiveGroupFilter !== '__global__' &&
+        row.group_name !== effectiveGroupFilter
+      ) {
+        return false
+      }
       if (modeFilter === 'inherited' && row.rule !== null) return false
       if (
         modeFilter === 'official_discount' &&
@@ -153,13 +218,14 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
       if (!term) return true
       return (
         row.model_name.toLowerCase().includes(term) ||
+        row.group_name.toLowerCase().includes(term) ||
         (row.vendor_name?.toLowerCase().includes(term) ?? false) ||
         (row.rule?.note.toLowerCase().includes(term) ?? false) ||
         (row.rule?.custom_expr.toLowerCase().includes(term) ?? false) ||
         (row.official?.billing_expr.toLowerCase().includes(term) ?? false)
       )
     })
-  }, [mergedRows, modeFilter, searchQuery])
+  }, [effectiveGroupFilter, mergedRows, modeFilter, searchQuery])
 
   const defaultPct = formatOfficialDiscountPercentage(
     props.book.default_official_discount
@@ -304,6 +370,15 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
                 <Pencil className='mr-1.5 size-3.5' />
                 {t('Edit book')}
               </Button>
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                onClick={() => props.onCloneBook(props.book)}
+              >
+                <Copy className='mr-1.5 size-3.5' />
+                {t('Clone')}
+              </Button>
               {!props.book.is_default ? (
                 <Button
                   type='button'
@@ -445,19 +520,51 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
             </div>
           </div>
 
-          <div className='relative w-full lg:w-72'>
-            <Search className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2' />
-            <Input
-              type='search'
-              value={searchQuery}
-              autoCorrect='off'
-              autoCapitalize='none'
-              spellCheck={false}
-              className='h-8 pl-8 text-xs'
-              placeholder={t('Filter models, expressions, or notes...')}
-              aria-label={t('Filter models, expressions, or notes...')}
-              onChange={(event) => setSearchQuery(event.target.value)}
-            />
+          <div className='flex flex-wrap items-center gap-2'>
+            {ruleGroups.length > 0 ? (
+              <Select<string>
+                value={effectiveGroupFilter}
+                onValueChange={(val) => {
+                  if (val) setGroupFilter(val)
+                }}
+              >
+                <SelectTrigger className='h-8 w-44 text-xs'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value='all'>{t('All Groups')}</SelectItem>
+                    <SelectItem value='__global__'>
+                      {t('All groups (model-wide)')}
+                    </SelectItem>
+                    {ruleGroups.map((group) => (
+                      <SelectItem key={group} value={group}>
+                        {group}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            ) : null}
+
+            <div className='relative w-full lg:w-64'>
+              <Search className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2' />
+              <Input
+                type='search'
+                value={searchQuery}
+                autoCorrect='off'
+                autoCapitalize='none'
+                spellCheck={false}
+                className='h-8 pl-8 text-xs'
+                placeholder={t(
+                  'Filter groups, models, expressions, or notes...'
+                )}
+                aria-label={t(
+                  'Filter groups, models, expressions, or notes...'
+                )}
+                onChange={(event) => setSearchQuery(event.target.value)}
+              />
+            </div>
           </div>
         </div>
 
@@ -502,6 +609,7 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
             <Table>
               <TableHeader>
                 <TableRow className='bg-muted/40 hover:bg-muted/40'>
+                  <TableHead>{t('Group')}</TableHead>
                   <TableHead>{t('Model')}</TableHead>
                   <TableHead>{t('1.0x Official Baseline')}</TableHead>
                   <TableHead>{t('Pricing Mode')}</TableHead>
@@ -512,18 +620,44 @@ export function PriceBookCatalogPanel(props: PriceBookCatalogPanelProps) {
               </TableHeader>
               <TableBody>
                 {filteredRows.map((row) => (
-                  <TableRow key={row.model_name}>
+                  <TableRow key={row.key}>
                     <TableCell>
-                      <div className='flex flex-col gap-0.5'>
-                        <span className='font-mono text-xs font-medium'>
-                          {row.model_name}
-                        </span>
-                        {row.vendor_name ? (
-                          <span className='text-muted-foreground text-[11px]'>
-                            {row.vendor_name}
+                      {row.group_name ? (
+                        <GroupBadge group={row.group_name} size='sm' />
+                      ) : (
+                        <Badge
+                          variant='outline'
+                          className='text-muted-foreground text-[11px] font-normal'
+                        >
+                          {t('All groups')}
+                        </Badge>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      {row.model_name === PRICE_BOOK_WILDCARD_MODEL ? (
+                        <div className='flex items-center gap-1.5'>
+                          <Badge
+                            variant='secondary'
+                            className='font-mono text-xs'
+                          >
+                            *
+                          </Badge>
+                          <span className='text-xs font-medium'>
+                            {t('All models in group')}
                           </span>
-                        ) : null}
-                      </div>
+                        </div>
+                      ) : (
+                        <div className='flex flex-col gap-0.5'>
+                          <span className='font-mono text-xs font-medium'>
+                            {row.model_name}
+                          </span>
+                          {row.vendor_name ? (
+                            <span className='text-muted-foreground text-[11px]'>
+                              {row.vendor_name}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell>
                       {row.official ? (

@@ -21,6 +21,7 @@ import { z } from 'zod'
 type Translate = (key: string) => string
 
 export const PRICE_BOOK_CODE_PATTERN = /^[a-z0-9][a-z0-9_-]{1,126}$/
+export const PRICE_BOOK_WILDCARD_MODEL = '*'
 
 export const OFFICIAL_DISCOUNT_PRESETS = [
   1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.5,
@@ -91,6 +92,13 @@ export type PriceBookFormValues = z.infer<
 export function createPriceBookItemSchema(t: Translate) {
   return z
     .object({
+      group_name: z
+        .string()
+        .trim()
+        .max(64)
+        .refine((v) => v !== PRICE_BOOK_WILDCARD_MODEL, {
+          message: t('Leave group empty to match all groups'),
+        }),
       model_name: z.string().trim().min(1, t('Model is required')).max(191),
       mode: z.enum(['official_discount', 'custom_expr']),
       official_discount: z
@@ -103,6 +111,24 @@ export function createPriceBookItemSchema(t: Translate) {
       note: z.string().trim().max(2000),
     })
     .superRefine((values, context) => {
+      if (values.model_name === PRICE_BOOK_WILDCARD_MODEL) {
+        if (!values.group_name) {
+          context.addIssue({
+            code: 'custom',
+            message: t(
+              'Wildcard "*" requires selecting a specific group; use Default Official Discount for all groups.'
+            ),
+            path: ['group_name'],
+          })
+        }
+        if (values.mode === 'custom_expr') {
+          context.addIssue({
+            code: 'custom',
+            message: t('Wildcard "*" only supports Official Discount Factor'),
+            path: ['mode'],
+          })
+        }
+      }
       if (values.mode === 'custom_expr' && !values.custom_expr) {
         context.addIssue({
           code: 'custom',
@@ -141,6 +167,13 @@ export function createUserPriceOverrideSchema(t: Translate) {
       .number(t('Enter a valid user ID'))
       .int(t('User ID must be an integer'))
       .positive(t('User ID must be greater than zero')),
+    group_name: z
+      .string()
+      .trim()
+      .max(64)
+      .refine((v) => v !== PRICE_BOOK_WILDCARD_MODEL, {
+        message: t('Leave group empty to match all groups'),
+      }),
     model_name: z.string().trim().min(1, t('Model is required')).max(191),
     official_discount: z
       .number(t('Enter a valid official discount factor'))

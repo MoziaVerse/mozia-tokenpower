@@ -23,6 +23,7 @@ const (
 	MoziaPriceBookKindPlatformDirect       = "platform_direct"
 	MoziaPriceBookItemModeOfficialDiscount = "official_discount"
 	MoziaPriceBookItemModeCustomExpr       = "custom_expr"
+	MoziaPriceBookWildcardModel            = "*"
 	MoziaMaxOfficialDiscountFactor         = 10.0
 	moziaExpiredOverrideRetentionSeconds   = 7 * 24 * 3600
 )
@@ -53,13 +54,16 @@ type MoziaPriceBook struct {
 	UpdatedAt               int64   `json:"updated_at" gorm:"autoUpdateTime"`
 }
 
-// MoziaPriceBookItem overrides one model inside a MoziaPriceBook using either
-// an official discount factor (e.g. 0.85 = 85% of official) or a custom
-// billingexpr contract expression.
+// MoziaPriceBookItem overrides one model (or all models in a group via "*")
+// inside a MoziaPriceBook using either an official discount factor (e.g. 0.85 =
+// 85% of official) or a custom billingexpr contract expression.
+// An empty GroupName matches all groups; a non-empty GroupName scopes the rule
+// to that exact group.
 type MoziaPriceBookItem struct {
 	Id               int64   `json:"id" gorm:"primaryKey;autoIncrement"`
-	PriceBookId      int64   `json:"price_book_id" gorm:"type:bigint;not null;uniqueIndex:uq_mozia_price_book_item,priority:1"`
-	ModelName        string  `json:"model_name" gorm:"type:varchar(191);not null;uniqueIndex:uq_mozia_price_book_item,priority:2"`
+	PriceBookId      int64   `json:"price_book_id" gorm:"type:bigint;not null;uniqueIndex:uq_mozia_price_book_item_group,priority:1"`
+	GroupName        string  `json:"group_name" gorm:"type:varchar(64);not null;default:'';index;uniqueIndex:uq_mozia_price_book_item_group,priority:2"`
+	ModelName        string  `json:"model_name" gorm:"type:varchar(191);not null;uniqueIndex:uq_mozia_price_book_item_group,priority:3"`
 	Mode             string  `json:"mode" gorm:"type:varchar(32);not null"`
 	OfficialDiscount float64 `json:"official_discount" gorm:"not null"`
 	Currency         string  `json:"currency" gorm:"type:varchar(8);not null"`
@@ -81,15 +85,16 @@ type MoziaUserPriceBookBinding struct {
 	UpdatedAt   int64  `json:"updated_at" gorm:"autoUpdateTime"`
 }
 
-// MoziaUserPriceOverride represents a per-user, per-model promotional or
-// scenario-pack price entitlement anchored to 1.0x official pricing. When a
-// user has both a PriceBook and active overrides, billing takes MIN (best price)
-// rather than multiplying discounts together.
+// MoziaUserPriceOverride represents a per-user, optional per-group, per-model
+// (or "*" wildcard) promotional or scenario-pack price entitlement anchored to
+// 1.0x official pricing. When a user has both a PriceBook and active overrides,
+// billing takes MIN (best price) rather than multiplying discounts together.
 type MoziaUserPriceOverride struct {
 	Id               int64   `json:"id" gorm:"primaryKey;autoIncrement"`
-	UserId           int     `json:"user_id" gorm:"not null;index;uniqueIndex:uq_mozia_user_price_override,priority:1"`
-	ModelName        string  `json:"model_name" gorm:"type:varchar(191);not null;index;uniqueIndex:uq_mozia_user_price_override,priority:2"`
-	Source           string  `json:"source" gorm:"type:varchar(128);not null;uniqueIndex:uq_mozia_user_price_override,priority:3"`
+	UserId           int     `json:"user_id" gorm:"not null;index;uniqueIndex:uq_mozia_user_price_override_group,priority:1"`
+	GroupName        string  `json:"group_name" gorm:"type:varchar(64);not null;default:'';index;uniqueIndex:uq_mozia_user_price_override_group,priority:2"`
+	ModelName        string  `json:"model_name" gorm:"type:varchar(191);not null;index;uniqueIndex:uq_mozia_user_price_override_group,priority:3"`
+	Source           string  `json:"source" gorm:"type:varchar(128);not null;uniqueIndex:uq_mozia_user_price_override_group,priority:4"`
 	OfficialDiscount float64 `json:"official_discount" gorm:"not null"`
 	ExpiresAt        int64   `json:"expires_at" gorm:"type:bigint;not null;index"`
 	Note             string  `json:"note" gorm:"type:varchar(512);not null"`
@@ -119,9 +124,14 @@ type MoziaUserPriceOverrideView struct {
 	Username string `json:"username"`
 }
 
+type MoziaPriceBookItemKey struct {
+	GroupName string
+	ModelName string
+}
+
 type MoziaPriceBookCacheEntry struct {
-	Book         MoziaPriceBook
-	ItemsByModel map[string]MoziaPriceBookItem
+	Book       MoziaPriceBook
+	ItemsByKey map[MoziaPriceBookItemKey]MoziaPriceBookItem
 }
 
 type MoziaPriceBookSnapshot struct {
@@ -146,14 +156,13 @@ type MoziaResolvedCustomerPricing struct {
 }
 
 type MoziaCustomerPricingOverrideSummary struct {
+	GroupName        string  `json:"group_name,omitempty"`
 	ModelName        string  `json:"model_name"`
 	OfficialDiscount float64 `json:"official_discount"`
 	ExpiresAt        int64   `json:"expires_at,omitempty"`
 }
 
 type MoziaCustomerPricingSummary struct {
-	PriceBookName           string                                `json:"price_book_name,omitempty"`
-	IsDefaultPriceBook      bool                                  `json:"is_default_price_book"`
 	DefaultOfficialDiscount float64                               `json:"default_official_discount,omitempty"`
 	ActiveOverrides         []MoziaCustomerPricingOverrideSummary `json:"active_overrides,omitempty"`
 }
@@ -184,45 +193,65 @@ func SetMoziaPriceBookSnapshotForTest(next *MoziaPriceBookSnapshot) *MoziaPriceB
 	return prev
 }
 
-func (s *MoziaPriceBookSnapshot) defaultBookChangesPrice(billingModelName, originModelName string) bool {
-	if s == nil || s.DefaultBook == nil || !s.DefaultBook.Book.Enabled {
-		return false
-	}
-	if item, ok := lookupPriceBookItem(s.DefaultBook.ItemsByModel, originModelName, billingModelName); ok {
-		if item.Mode == MoziaPriceBookItemModeCustomExpr {
-			return true
-		}
-		return math.Abs(item.OfficialDiscount-1.0) > 1e-12
-	}
-	return math.Abs(s.DefaultBook.Book.DefaultOfficialDiscount-1.0) > 1e-12
-}
-
-func lookupPriceBookItem(items map[string]MoziaPriceBookItem, originModelName, billingModelName string) (MoziaPriceBookItem, bool) {
+// lookupPriceBookItem resolves the single winning item inside a price book
+// using strict 4-level precedence (caller falls back to book default on miss):
+//  1. (groupName, exact model)
+//  2. (groupName, "*")
+//  3. ("", exact model)
+//  4. book DefaultOfficialDiscount (miss)
+func lookupPriceBookItem(items map[MoziaPriceBookItemKey]MoziaPriceBookItem, groupName, originModelName, billingModelName string) (MoziaPriceBookItem, bool) {
 	if len(items) == 0 {
 		return MoziaPriceBookItem{}, false
 	}
-	if originModelName != "" {
-		if item, ok := items[originModelName]; ok {
+	if groupName != "" {
+		if originModelName != "" {
+			if item, ok := items[MoziaPriceBookItemKey{GroupName: groupName, ModelName: originModelName}]; ok {
+				return item, true
+			}
+		}
+		if billingModelName != "" && billingModelName != originModelName {
+			if item, ok := items[MoziaPriceBookItemKey{GroupName: groupName, ModelName: billingModelName}]; ok {
+				return item, true
+			}
+		}
+		if item, ok := items[MoziaPriceBookItemKey{GroupName: groupName, ModelName: MoziaPriceBookWildcardModel}]; ok {
 			return item, true
 		}
 	}
-	if billingModelName != "" && billingModelName != originModelName {
-		if item, ok := items[billingModelName]; ok {
+	if originModelName != "" && originModelName != MoziaPriceBookWildcardModel {
+		if item, ok := items[MoziaPriceBookItemKey{GroupName: "", ModelName: originModelName}]; ok {
+			return item, true
+		}
+	}
+	if billingModelName != "" && billingModelName != originModelName && billingModelName != MoziaPriceBookWildcardModel {
+		if item, ok := items[MoziaPriceBookItemKey{GroupName: "", ModelName: billingModelName}]; ok {
 			return item, true
 		}
 	}
 	return MoziaPriceBookItem{}, false
 }
 
-// ResolveMoziaCustomerPricing resolves a user's effective model pricing from
-// the in-memory PriceBook snapshot and active UserPriceOverrides.
+// ResolveMoziaCustomerPricing resolves a user's effective group-agnostic model
+// pricing from the in-memory PriceBook snapshot and active UserPriceOverrides.
+func ResolveMoziaCustomerPricing(userId int, billingModelName string, originModelName string, isResellerCustomerOpt ...bool) MoziaResolvedCustomerPricing {
+	return ResolveMoziaCustomerPricingForGroup(userId, "", billingModelName, originModelName, isResellerCustomerOpt...)
+}
+
+// ResolveMoziaCustomerPricingForGroup resolves a user's effective model pricing
+// for a specific request group from the in-memory PriceBook snapshot and active
+// UserPriceOverrides.
 //
 // Invariants:
-//   - Never depends on channel_id: upstream retries never alter customer retail price.
-//   - PriceBook and UserPriceOverride combine via MIN (best price), never multiplication.
+//   - Never depends on channel_id: upstream retries within a group never alter
+//     customer retail price.
+//   - Within the active price book, precedence is:
+//     (group, model) > (group, "*") > ("", model) > book default.
+//   - PriceBook and matching UserPriceOverrides combine via MIN (best price),
+//     never multiplication.
 //   - Active reseller customers without an explicit direct PriceBook binding stay at
 //     1.0x official base pricing so reseller retail/wholesale settlement applies cleanly.
-func ResolveMoziaCustomerPricing(userId int, billingModelName string, originModelName string, isResellerCustomerOpt ...bool) MoziaResolvedCustomerPricing {
+func ResolveMoziaCustomerPricingForGroup(userId int, groupName string, billingModelName string, originModelName string, isResellerCustomerOpt ...bool) MoziaResolvedCustomerPricing {
+	groupName = strings.TrimSpace(groupName)
 	billingModelName = strings.TrimSpace(billingModelName)
 	originModelName = strings.TrimSpace(originModelName)
 	if billingModelName == "" {
@@ -240,13 +269,22 @@ func ResolveMoziaCustomerPricing(userId int, billingModelName string, originMode
 	overrideSource := ""
 	if userId > 0 {
 		if byModel := snap.UserOverrides[userId]; len(byModel) > 0 {
-			candidates := []string{originModelName}
+			candidates := make([]string, 0, 3)
+			if originModelName != "" {
+				candidates = append(candidates, originModelName)
+			}
 			if billingModelName != "" && billingModelName != originModelName {
 				candidates = append(candidates, billingModelName)
+			}
+			if !slices.Contains(candidates, MoziaPriceBookWildcardModel) {
+				candidates = append(candidates, MoziaPriceBookWildcardModel)
 			}
 			for _, candidate := range candidates {
 				for _, ov := range byModel[candidate] {
 					if ov.Expired(now) || ov.OfficialDiscount <= 0 {
+						continue
+					}
+					if ov.GroupName != "" && ov.GroupName != groupName {
 						continue
 					}
 					if !hasOverride || ov.OfficialDiscount < overrideDiscount {
@@ -295,7 +333,7 @@ func ResolveMoziaCustomerPricing(userId int, billingModelName string, originMode
 		}
 	}
 
-	if item, found := lookupPriceBookItem(bookEntry.ItemsByModel, originModelName, billingModelName); found {
+	if item, found := lookupPriceBookItem(bookEntry.ItemsByKey, groupName, originModelName, billingModelName); found {
 		if item.Mode == MoziaPriceBookItemModeCustomExpr && strings.TrimSpace(item.CustomExpr) != "" {
 			return MoziaResolvedCustomerPricing{
 				Applied:            true,
@@ -345,12 +383,40 @@ func ResolveMoziaCustomerPricing(userId int, billingModelName string, originMode
 	}
 }
 
+// ResolveMoziaGroupDisplayDiscounts returns the viewer's group-level wildcard
+// discount factor for each usable group whose effective factor differs from 1.0x.
+func ResolveMoziaGroupDisplayDiscounts(userId int, usableGroups map[string]string) map[string]float64 {
+	if len(usableGroups) == 0 {
+		return nil
+	}
+	discounts := make(map[string]float64)
+	for groupName := range usableGroups {
+		resolved := ResolveMoziaCustomerPricingForGroup(userId, groupName, MoziaPriceBookWildcardModel, MoziaPriceBookWildcardModel)
+		if resolved.Mode == MoziaPriceBookItemModeCustomExpr {
+			continue
+		}
+		if resolved.OfficialFactor > 0 && math.Abs(resolved.OfficialFactor-1.0) > 1e-9 {
+			discounts[groupName] = resolved.OfficialFactor
+		}
+	}
+	if len(discounts) == 0 {
+		return nil
+	}
+	return discounts
+}
+
 // GetMoziaCustomerPricingSummary returns customer-safe summary metadata about
-// the viewer's active price book binding and personal model discount overrides.
-// Returns nil when the viewer is on the default 1.0x book with no active overrides.
-func GetMoziaCustomerPricingSummary(userId int) *MoziaCustomerPricingSummary {
+// the viewer's active discounts without exposing internal price book names.
+// Returns nil when the viewer has no default discount (< 1.0x or != 1.0x) and
+// no active effective overrides.
+func GetMoziaCustomerPricingSummary(userId int, usableGroupsOpt ...map[string]string) *MoziaCustomerPricingSummary {
 	snap := GetMoziaPriceBookSnapshot()
 	now := time.Now().Unix()
+
+	var usableGroups map[string]string
+	if len(usableGroupsOpt) > 0 {
+		usableGroups = usableGroupsOpt[0]
+	}
 
 	var bookEntry *MoziaPriceBookCacheEntry
 	if userId > 0 {
@@ -364,48 +430,92 @@ func GetMoziaCustomerPricingSummary(userId int) *MoziaCustomerPricingSummary {
 		bookEntry = snap.DefaultBook
 	}
 
-	summary := &MoziaCustomerPricingSummary{
-		IsDefaultPriceBook: true,
-	}
+	summary := &MoziaCustomerPricingSummary{}
 	if bookEntry != nil {
-		summary.PriceBookName = strings.TrimSpace(bookEntry.Book.Name)
-		summary.IsDefaultPriceBook = bookEntry.Book.IsDefault
 		summary.DefaultOfficialDiscount = bookEntry.Book.DefaultOfficialDiscount
 	}
 
 	if userId > 0 {
 		if byModel := snap.UserOverrides[userId]; len(byModel) > 0 {
-			overrides := make([]MoziaCustomerPricingOverrideSummary, 0, len(byModel))
+			bestByKey := make(map[MoziaPriceBookItemKey]*MoziaUserPriceOverride)
 			for modelName, list := range byModel {
-				var best *MoziaUserPriceOverride
 				for i := range list {
 					ov := &list[i]
 					if ov.Expired(now) || ov.OfficialDiscount <= 0 {
 						continue
 					}
+					if usableGroups != nil && ov.GroupName != "" {
+						if _, ok := usableGroups[ov.GroupName]; !ok {
+							continue
+						}
+					}
+					if modelName != MoziaPriceBookWildcardModel {
+						shadowed := false
+						if ov.GroupName != "" {
+							resolved := ResolveMoziaCustomerPricingForGroup(userId, ov.GroupName, modelName, modelName)
+							shadowed = resolved.Mode == MoziaPriceBookItemModeOfficialDiscount && resolved.OfficialFactor < ov.OfficialDiscount-1e-9
+						} else {
+							checked := 0
+							shadowed = true
+							for groupName := range usableGroups {
+								if groupName == "" || groupName == "auto" {
+									continue
+								}
+								checked++
+								resolved := ResolveMoziaCustomerPricingForGroup(userId, groupName, modelName, modelName)
+								if resolved.Mode != MoziaPriceBookItemModeOfficialDiscount || resolved.OfficialFactor >= ov.OfficialDiscount-1e-9 {
+									shadowed = false
+									break
+								}
+							}
+							if checked == 0 {
+								resolved := ResolveMoziaCustomerPricingForGroup(userId, "", modelName, modelName)
+								shadowed = resolved.Mode == MoziaPriceBookItemModeOfficialDiscount && resolved.OfficialFactor < ov.OfficialDiscount-1e-9
+							}
+						}
+						if shadowed {
+							continue
+						}
+					}
+					key := MoziaPriceBookItemKey{GroupName: ov.GroupName, ModelName: modelName}
+					best := bestByKey[key]
 					if best == nil || ov.OfficialDiscount < best.OfficialDiscount ||
 						(math.Abs(ov.OfficialDiscount-best.OfficialDiscount) <= 1e-12 &&
 							(ov.ExpiresAt == 0 || (best.ExpiresAt > 0 && ov.ExpiresAt > best.ExpiresAt))) {
-						best = ov
+						bestByKey[key] = ov
 					}
 				}
-				if best != nil {
-					overrides = append(overrides, MoziaCustomerPricingOverrideSummary{
-						ModelName:        modelName,
-						OfficialDiscount: best.OfficialDiscount,
-						ExpiresAt:        best.ExpiresAt,
-					})
-				}
+			}
+			overrides := make([]MoziaCustomerPricingOverrideSummary, 0, len(bestByKey))
+			for key, best := range bestByKey {
+				overrides = append(overrides, MoziaCustomerPricingOverrideSummary{
+					GroupName:        key.GroupName,
+					ModelName:        key.ModelName,
+					OfficialDiscount: best.OfficialDiscount,
+					ExpiresAt:        best.ExpiresAt,
+				})
 			}
 			slices.SortFunc(overrides, func(a, b MoziaCustomerPricingOverrideSummary) int {
+				if cmp := strings.Compare(a.GroupName, b.GroupName); cmp != 0 {
+					return cmp
+				}
+				if a.ModelName == MoziaPriceBookWildcardModel && b.ModelName != MoziaPriceBookWildcardModel {
+					return -1
+				}
+				if b.ModelName == MoziaPriceBookWildcardModel && a.ModelName != MoziaPriceBookWildcardModel {
+					return 1
+				}
 				return strings.Compare(a.ModelName, b.ModelName)
 			})
 			summary.ActiveOverrides = overrides
 		}
 	}
 
-	hasDiscountDefault := summary.DefaultOfficialDiscount > 0 && math.Abs(summary.DefaultOfficialDiscount-1.0) > 1e-9
-	if summary.IsDefaultPriceBook && !hasDiscountDefault && len(summary.ActiveOverrides) == 0 {
+	hasDiscountDefault := summary.DefaultOfficialDiscount > 0 && summary.DefaultOfficialDiscount < 1.0-1e-9
+	if !hasDiscountDefault {
+		summary.DefaultOfficialDiscount = 0
+	}
+	if !hasDiscountDefault && len(summary.ActiveOverrides) == 0 {
 		return nil
 	}
 	return summary
@@ -458,6 +568,7 @@ func ValidateMoziaPriceBook(book MoziaPriceBook) error {
 }
 
 func NormalizeMoziaPriceBookItem(item MoziaPriceBookItem) MoziaPriceBookItem {
+	item.GroupName = strings.TrimSpace(item.GroupName)
 	item.ModelName = strings.TrimSpace(item.ModelName)
 	item.Mode = strings.ToLower(strings.TrimSpace(item.Mode))
 	if item.Mode == "" {
@@ -480,8 +591,22 @@ func NormalizeMoziaPriceBookItem(item MoziaPriceBookItem) MoziaPriceBookItem {
 
 func ValidateMoziaPriceBookItem(item MoziaPriceBookItem) error {
 	item = NormalizeMoziaPriceBookItem(item)
+	if len(item.GroupName) > 64 {
+		return fmt.Errorf("group_name must be at most 64 characters")
+	}
+	if item.GroupName == MoziaPriceBookWildcardModel {
+		return fmt.Errorf("group_name cannot be '*'; leave empty to match all groups")
+	}
 	if item.ModelName == "" || len(item.ModelName) > 191 {
 		return fmt.Errorf("model_name is required and must be at most 191 characters")
+	}
+	if item.ModelName == MoziaPriceBookWildcardModel {
+		if item.GroupName == "" {
+			return fmt.Errorf("wildcard model '*' requires a specific group_name; use default_official_discount for the book fallback")
+		}
+		if item.Mode != MoziaPriceBookItemModeOfficialDiscount {
+			return fmt.Errorf("wildcard model '*' only supports official_discount mode")
+		}
 	}
 	if len(item.Note) > 10000 {
 		return fmt.Errorf("note is too long")
@@ -506,6 +631,7 @@ func ValidateMoziaPriceBookItem(item MoziaPriceBookItem) error {
 }
 
 func NormalizeMoziaUserPriceOverride(override MoziaUserPriceOverride) MoziaUserPriceOverride {
+	override.GroupName = strings.TrimSpace(override.GroupName)
 	override.ModelName = strings.TrimSpace(override.ModelName)
 	override.Source = strings.ToLower(strings.TrimSpace(override.Source))
 	override.Note = strings.TrimSpace(override.Note)
@@ -519,6 +645,12 @@ func ValidateMoziaUserPriceOverride(override MoziaUserPriceOverride) error {
 	override = NormalizeMoziaUserPriceOverride(override)
 	if override.UserId <= 0 {
 		return fmt.Errorf("user_id must be greater than 0")
+	}
+	if len(override.GroupName) > 64 {
+		return fmt.Errorf("group_name must be at most 64 characters")
+	}
+	if override.GroupName == MoziaPriceBookWildcardModel {
+		return fmt.Errorf("group_name cannot be '*'; leave empty to match all groups")
 	}
 	if override.ModelName == "" || len(override.ModelName) > 191 {
 		return fmt.Errorf("model_name must not be empty")
@@ -559,8 +691,8 @@ func LoadMoziaPriceBookCache() error {
 	next := emptyMoziaPriceBookSnapshot()
 	for i := range books {
 		entry := &MoziaPriceBookCacheEntry{
-			Book:         books[i],
-			ItemsByModel: make(map[string]MoziaPriceBookItem),
+			Book:       books[i],
+			ItemsByKey: make(map[MoziaPriceBookItemKey]MoziaPriceBookItem),
 		}
 		next.BooksByID[books[i].Id] = entry
 		if books[i].IsDefault || books[i].Code == MoziaPlatformDefaultPriceBookCode {
@@ -569,7 +701,13 @@ func LoadMoziaPriceBookCache() error {
 	}
 	for _, item := range items {
 		if entry := next.BooksByID[item.PriceBookId]; entry != nil {
-			entry.ItemsByModel[item.ModelName] = item
+			key := MoziaPriceBookItemKey{
+				GroupName: strings.TrimSpace(item.GroupName),
+				ModelName: strings.TrimSpace(item.ModelName),
+			}
+			item.GroupName = key.GroupName
+			item.ModelName = key.ModelName
+			entry.ItemsByKey[key] = item
 		}
 	}
 	for _, binding := range bindings {
@@ -640,7 +778,7 @@ func ListMoziaPriceBooks() ([]MoziaPriceBookWithItems, error) {
 		return nil, err
 	}
 	var items []MoziaPriceBookItem
-	if err := DB.Order("model_name ASC").Find(&items).Error; err != nil {
+	if err := DB.Order("group_name ASC").Order("model_name ASC").Find(&items).Error; err != nil {
 		return nil, err
 	}
 	var counts []struct {
@@ -676,6 +814,72 @@ func ListMoziaPriceBooks() ([]MoziaPriceBookWithItems, error) {
 		})
 	}
 	return result, nil
+}
+
+func CloneMoziaPriceBook(sourceId int64, book MoziaPriceBook) (*MoziaPriceBookWithItems, error) {
+	if sourceId <= 0 {
+		return nil, ErrMoziaPriceBookNotFound
+	}
+	book = NormalizeMoziaPriceBook(book)
+	if book.Code == MoziaPlatformDefaultPriceBookCode {
+		return nil, ErrMoziaPriceBookCodeConflict
+	}
+	book.IsDefault = false
+	if err := ValidateMoziaPriceBook(book); err != nil {
+		return nil, err
+	}
+	var clonedItems []MoziaPriceBookItem
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var source MoziaPriceBook
+		if err := tx.First(&source, sourceId).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrMoziaPriceBookNotFound
+			}
+			return err
+		}
+		var count int64
+		if err := tx.Model(&MoziaPriceBook{}).Where("code = ?", book.Code).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrMoziaPriceBookCodeConflict
+		}
+		if err := tx.Create(&book).Error; err != nil {
+			return err
+		}
+		var sourceItems []MoziaPriceBookItem
+		if err := tx.Where("price_book_id = ?", source.Id).Order("group_name ASC").Order("model_name ASC").Find(&sourceItems).Error; err != nil {
+			return err
+		}
+		clonedItems = make([]MoziaPriceBookItem, 0, len(sourceItems))
+		for _, src := range sourceItems {
+			copied := MoziaPriceBookItem{
+				PriceBookId:      book.Id,
+				GroupName:        src.GroupName,
+				ModelName:        src.ModelName,
+				Mode:             src.Mode,
+				OfficialDiscount: src.OfficialDiscount,
+				Currency:         src.Currency,
+				CustomExpr:       src.CustomExpr,
+				Note:             src.Note,
+			}
+			if err := tx.Create(&copied).Error; err != nil {
+				return err
+			}
+			clonedItems = append(clonedItems, copied)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = LoadMoziaPriceBookCache()
+	InvalidatePricingCache()
+	return &MoziaPriceBookWithItems{
+		MoziaPriceBook: book,
+		Items:          clonedItems,
+		BoundUsers:     0,
+	}, nil
 }
 
 func CreateMoziaPriceBook(book MoziaPriceBook) (*MoziaPriceBook, error) {
@@ -826,7 +1030,7 @@ func UpsertMoziaPriceBookItem(priceBookId int64, item MoziaPriceBookItem) (*Mozi
 		}
 		var existing MoziaPriceBookItem
 		findErr := lockForUpdate(tx).
-			Where("price_book_id = ? AND model_name = ?", priceBookId, item.ModelName).
+			Where("price_book_id = ? AND group_name = ? AND model_name = ?", priceBookId, item.GroupName, item.ModelName).
 			First(&existing).Error
 		if findErr == nil {
 			existing.Mode = item.Mode
@@ -857,14 +1061,15 @@ func UpsertMoziaPriceBookItem(priceBookId int64, item MoziaPriceBookItem) (*Mozi
 	return &saved, nil
 }
 
-func DeleteMoziaPriceBookItem(priceBookId int64, modelName string) (bool, error) {
+func DeleteMoziaPriceBookItem(priceBookId int64, groupName string, modelName string) (bool, error) {
+	groupName = strings.TrimSpace(groupName)
 	modelName = strings.TrimSpace(modelName)
 	if priceBookId <= 0 || modelName == "" {
 		return false, nil
 	}
 	deleted := false
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Where("price_book_id = ? AND model_name = ?", priceBookId, modelName).Delete(&MoziaPriceBookItem{})
+		result := tx.Where("price_book_id = ? AND group_name = ? AND model_name = ?", priceBookId, groupName, modelName).Delete(&MoziaPriceBookItem{})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -1020,7 +1225,7 @@ func ListActiveMoziaUserPriceOverrides(userIdFilter int) ([]MoziaUserPriceOverri
 		query = query.Where("user_id = ?", userIdFilter)
 	}
 	var rows []MoziaUserPriceOverride
-	if err := query.Order("user_id ASC").Order("model_name ASC").Order("source ASC").Find(&rows).Error; err != nil {
+	if err := query.Order("user_id ASC").Order("group_name ASC").Order("model_name ASC").Order("source ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
@@ -1061,7 +1266,7 @@ func UpsertMoziaUserPriceOverride(override MoziaUserPriceOverride) (*MoziaUserPr
 		}
 		var existing MoziaUserPriceOverride
 		findErr := lockForUpdate(tx).
-			Where("user_id = ? AND model_name = ? AND source = ?", override.UserId, override.ModelName, override.Source).
+			Where("user_id = ? AND group_name = ? AND model_name = ? AND source = ?", override.UserId, override.GroupName, override.ModelName, override.Source).
 			First(&existing).Error
 		if findErr == nil {
 			existing.OfficialDiscount = override.OfficialDiscount
@@ -1089,7 +1294,8 @@ func UpsertMoziaUserPriceOverride(override MoziaUserPriceOverride) (*MoziaUserPr
 	return &saved, nil
 }
 
-func DeleteMoziaUserPriceOverride(userId int, modelName string, source string) error {
+func DeleteMoziaUserPriceOverride(userId int, groupName string, modelName string, source string) error {
+	groupName = strings.TrimSpace(groupName)
 	modelName = strings.TrimSpace(modelName)
 	source = strings.ToLower(strings.TrimSpace(source))
 	if userId <= 0 || modelName == "" {
@@ -1097,7 +1303,7 @@ func DeleteMoziaUserPriceOverride(userId int, modelName string, source string) e
 	}
 	cutoff := time.Now().Unix() - moziaExpiredOverrideRetentionSeconds
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Where("user_id = ? AND model_name = ? AND source = ?", userId, modelName, source).
+		result := tx.Where("user_id = ? AND group_name = ? AND model_name = ? AND source = ?", userId, groupName, modelName, source).
 			Delete(&MoziaUserPriceOverride{})
 		if result.Error != nil {
 			return result.Error
@@ -1138,9 +1344,24 @@ func GetUsernamesByIds(ids []int) (map[int]string, error) {
 	return usernames, nil
 }
 
-// Tokenpower has no domestic reseller or legacy price foundation tables. Seed
-// the neutral default without modifying existing group ratios or model prices.
+// Tokenpower has no domestic reseller or legacy price foundation tables. Drop
+// superseded pre-group unique indexes when upgrading an existing database, seed
+// the neutral default without modifying existing group ratios or model prices,
+// and warm the in-memory price book cache.
 func MigrateMoziaPricingFoundation() error {
+	if DB == nil {
+		return nil
+	}
+	if DB.Migrator().HasIndex(&MoziaPriceBookItem{}, "uq_mozia_price_book_item") {
+		if err := DB.Migrator().DropIndex(&MoziaPriceBookItem{}, "uq_mozia_price_book_item"); err != nil {
+			return err
+		}
+	}
+	if DB.Migrator().HasIndex(&MoziaUserPriceOverride{}, "uq_mozia_user_price_override") {
+		if err := DB.Migrator().DropIndex(&MoziaUserPriceOverride{}, "uq_mozia_user_price_override"); err != nil {
+			return err
+		}
+	}
 	if _, err := EnsurePlatformDefaultPriceBook(DB); err != nil {
 		return err
 	}

@@ -146,7 +146,21 @@ describe('MoziaPriceBooksPage', () => {
         enabled: true,
         created_at: 1700000000,
         updated_at: 1700000000,
-        items: [],
+        items: [
+          {
+            id: 1,
+            price_book_id: 1,
+            group_name: 'AWS Bedrock',
+            model_name: '*',
+            mode: 'official_discount',
+            official_discount: 0.64,
+            currency: '',
+            custom_expr: '',
+            note: 'AWS group rate',
+            created_at: 1700000000,
+            updated_at: 1700000000,
+          },
+        ],
         bound_users: 0,
       },
       {
@@ -189,6 +203,12 @@ describe('MoziaPriceBooksPage', () => {
             },
             { key: 'billing_setting.official_usd_rate', value: '7.3' },
           ],
+        })
+      }
+      if (config.method === 'get' && url === '/api/group/') {
+        return jsonResponse(config, {
+          success: true,
+          data: ['default', 'Claude优质', 'AWS Bedrock'],
         })
       }
       if (config.method === 'get' && url === '/api/pricing') {
@@ -280,9 +300,11 @@ describe('MoziaPriceBooksPage', () => {
       </QueryClientProvider>
     )
 
-    // Official model appears automatically in the unified matrix without manual entry
+    // Official model and group wildcard rule appear in the matrix
     await waitFor(() => {
       expect(screen.getByText('deepseek/deepseek-v3')).toBeInTheDocument()
+      expect(screen.getByText('AWS Bedrock')).toBeInTheDocument()
+      expect(screen.getByText('All models in group')).toBeInTheDocument()
     })
 
     // Open "Add Model Rule" dialog and verify the model dropdown portals outside
@@ -293,7 +315,9 @@ describe('MoziaPriceBooksPage', () => {
     })[0]
     await user.click(addModelRuleBtn)
     const addDialog = await screen.findByRole('dialog')
-    const modelInput = within(addDialog).getByRole('combobox')
+    const modelInput = within(addDialog).getByPlaceholderText(
+      /Search catalog|Search model|搜索/i
+    )
     await user.click(modelInput)
     const listbox = await screen.findByRole('listbox')
     expect(addDialog.contains(listbox)).toBe(false)
@@ -327,6 +351,7 @@ describe('MoziaPriceBooksPage', () => {
     await waitFor(() => {
       expect(savedRulePayloads).toEqual([
         {
+          group_name: '',
           model_name: 'deepseek/deepseek-v3',
           mode: 'official_discount',
           official_discount: 0.7,

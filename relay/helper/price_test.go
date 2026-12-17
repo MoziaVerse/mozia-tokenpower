@@ -853,8 +853,8 @@ func TestHandleGroupRatioUsesPriceBookMinWithOverrideAndIgnoresChannel(t *testin
 			DefaultOfficialDiscount: 0.9,
 			Enabled:                 true,
 		},
-		ItemsByModel: map[string]model.MoziaPriceBookItem{
-			"priority-model": {
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{ModelName: "priority-model"}: {
 				PriceBookId:      1,
 				ModelName:        "priority-model",
 				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
@@ -950,8 +950,8 @@ func TestModelPriceHelperSingleTrackOfficialUSDRateAndCustomExpr(t *testing.T) {
 			DefaultOfficialDiscount: 0.8,
 			Enabled:                 true,
 		},
-		ItemsByModel: map[string]model.MoziaPriceBookItem{
-			"claude-official-usd": {
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{ModelName: "claude-official-usd"}: {
 				PriceBookId: 2,
 				ModelName:   "claude-official-usd",
 				Mode:        model.MoziaPriceBookItemModeCustomExpr,
@@ -968,7 +968,7 @@ func TestModelPriceHelperSingleTrackOfficialUSDRateAndCustomExpr(t *testing.T) {
 			DefaultOfficialDiscount: 0.9,
 			Enabled:                 true,
 		},
-		ItemsByModel: map[string]model.MoziaPriceBookItem{},
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{},
 	}
 	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
 		DefaultBook:   defaultBook,
@@ -1062,4 +1062,151 @@ func TestModelPriceHelpersApplyUserPriceOverrideToRatioAndFixedPricing(t *testin
 	require.True(t, ok)
 	assert.Equal(t, int(modelPrice*common.QuotaPerUnit*0.36), fixedPrice.Quota)
 	assert.True(t, fixedPrice.GroupRatioInfo.HasUserModelRatio)
+}
+
+func TestHandleGroupRatioAndCrossGroupRefreshWithGroupDimensionPriceBook(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	origUSDRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 1.0
+	t.Cleanup(func() {
+		operation_setting.USDExchangeRate = origUSDRate
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		billing_setting.OfficialUSDRateOptionKey: `1`,
+		billing_setting.BillingModeOptionKey:     `{"claude-opus-4-7":"tiered_expr"}`,
+		billing_setting.BillingExprOptionKey:     `{"claude-opus-4-7":"tier(\"official\", p * 5 + c * 25)"}`,
+		"GroupRatio":                             `{"Claude优质":1,"Claude优质(支持蒸馏)":1,"AWS Bedrock":1}`,
+	}))
+
+	defaultBook := &model.MoziaPriceBookCacheEntry{
+		Book: model.MoziaPriceBook{
+			Id:                      1,
+			Code:                    model.MoziaPlatformDefaultPriceBookCode,
+			IsDefault:               true,
+			DefaultOfficialDiscount: 1.0,
+			Enabled:                 true,
+		},
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{GroupName: "Claude优质", ModelName: "*"}: {
+				PriceBookId:      1,
+				GroupName:        "Claude优质",
+				ModelName:        "*",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.35,
+			},
+			{GroupName: "Claude优质(支持蒸馏)", ModelName: "*"}: {
+				PriceBookId:      1,
+				GroupName:        "Claude优质(支持蒸馏)",
+				ModelName:        "*",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.45,
+			},
+			{GroupName: "AWS Bedrock", ModelName: "*"}: {
+				PriceBookId:      1,
+				GroupName:        "AWS Bedrock",
+				ModelName:        "*",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.64,
+			},
+		},
+	}
+	kaBook := &model.MoziaPriceBookCacheEntry{
+		Book: model.MoziaPriceBook{
+			Id:                      2,
+			Code:                    "ka_custom",
+			DefaultOfficialDiscount: 1.0,
+			Enabled:                 true,
+		},
+		ItemsByKey: map[model.MoziaPriceBookItemKey]model.MoziaPriceBookItem{
+			{GroupName: "Claude优质", ModelName: "*"}: {
+				PriceBookId:      2,
+				GroupName:        "Claude优质",
+				ModelName:        "*",
+				Mode:             model.MoziaPriceBookItemModeOfficialDiscount,
+				OfficialDiscount: 0.30,
+			},
+			{GroupName: "AWS Bedrock", ModelName: "claude-opus-4-7"}: {
+				PriceBookId: 2,
+				GroupName:   "AWS Bedrock",
+				ModelName:   "claude-opus-4-7",
+				Mode:        model.MoziaPriceBookItemModeCustomExpr,
+				Currency:    "USD",
+				CustomExpr:  `tier("ka_aws", p * 2 + c * 10)`,
+			},
+		},
+	}
+	prevSnap := model.SetMoziaPriceBookSnapshotForTest(&model.MoziaPriceBookSnapshot{
+		DefaultBook:  defaultBook,
+		BooksByID:    map[int64]*model.MoziaPriceBookCacheEntry{1: defaultBook, 2: kaBook},
+		UserBindings: map[int]int64{800: 2},
+		UserOverrides: map[int]map[string][]model.MoziaUserPriceOverride{
+			100: {
+				"*": {{
+					UserId:           100,
+					GroupName:        "AWS Bedrock",
+					ModelName:        "*",
+					Source:           "promo",
+					OfficialDiscount: 0.58,
+				}},
+			},
+		},
+	})
+	t.Cleanup(func() {
+		model.SetMoziaPriceBookSnapshotForTest(prevSnap)
+	})
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	// Same model across 3 groups resolves 3 distinct multipliers (with AWS personal promo 0.58).
+	for _, tc := range []struct {
+		group      string
+		wantFactor float64
+		wantQuota  int
+	}{
+		{"Claude优质", 0.35, 875},
+		{"Claude优质(支持蒸馏)", 0.45, 1125},
+		{"AWS Bedrock", 0.58, 1450},
+	} {
+		info := &relaycommon.RelayInfo{
+			UserId:              100,
+			OriginModelName:     "claude-opus-4-7",
+			UserGroup:           "default",
+			UsingGroup:          tc.group,
+			BillingRequestInput: &billingexpr.RequestInput{Body: []byte(`{}`)},
+		}
+		price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+		require.NoError(t, err)
+		assert.InDelta(t, tc.wantFactor, price.GroupRatioInfo.UserModelRatio, 1e-9, tc.group)
+		assert.Equal(t, tc.wantQuota, price.QuotaToPreConsume, tc.group)
+	}
+
+	// Cross-group retry switching from official_discount (Claude优质 0.30) to custom_expr (AWS Bedrock) rebuilds snapshot.
+	retryCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	retryCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	kaInfo := &relaycommon.RelayInfo{
+		UserId:              800,
+		OriginModelName:     "claude-opus-4-7",
+		UserGroup:           "default",
+		UsingGroup:          "Claude优质",
+		BillingRequestInput: &billingexpr.RequestInput{Body: []byte(`{}`)},
+	}
+	kaInfo.SetEstimatePromptTokens(1000)
+	firstPrice, err := ModelPriceHelper(retryCtx, kaInfo, 1000, &types.TokenCountMeta{})
+	require.NoError(t, err)
+	assert.Equal(t, 750, firstPrice.QuotaToPreConsume)
+	assert.Equal(t, "official", kaInfo.TieredBillingSnapshot.EstimatedTier)
+
+	retryCtx.Set("auto_group", "AWS Bedrock")
+	require.NoError(t, RefreshCustomerPricingForSelectedGroup(retryCtx, kaInfo))
+	assert.Equal(t, "AWS Bedrock", kaInfo.UsingGroup)
+	assert.Equal(t, "ka_aws", kaInfo.TieredBillingSnapshot.EstimatedTier)
+	assert.Equal(t, 1000, kaInfo.PriceData.QuotaToPreConsume)
 }

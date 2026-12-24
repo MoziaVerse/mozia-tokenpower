@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -655,6 +656,67 @@ func TestMoziaTelemetry_StreamingLeanJSON_AllFormats(t *testing.T) {
 	}
 	if !strings.Contains(s, `normal code with spaces`) {
 		t.Fatalf("must preserve non-base64 text under 'data' key")
+	}
+}
+
+func TestTrimTelemetryRequestJSONStripsToolsAndPreservesValidJSON(t *testing.T) {
+	// Case 1: Huge tools schema pushes body past 192 KiB, but stripping tools keeps full input intact & valid JSON.
+	bigToolDesc := strings.Repeat("tool-schema-description ", 6000)
+	payload1 := map[string]any{
+		"model":        "gpt-6.3-astra",
+		"instructions": "You are Codex.",
+		"tools": []map[string]any{
+			{"type": "function", "name": "huge_tool", "description": bigToolDesc},
+		},
+		"input": []map[string]any{
+			{"role": "user", "content": "请检查 mozia-erp 的渲染代码"},
+		},
+	}
+	raw1, _ := json.Marshal(payload1)
+	meta1 := parseTelemetryRequestMeta(raw1, "/v1/responses")
+	if meta1.ToolsConfigured != "yes" {
+		t.Fatalf("expected tools_configured=yes before trim, got %q", meta1.ToolsConfigured)
+	}
+	trimmed1 := trimTelemetryRequestJSON(raw1, 16*1024)
+	if len(trimmed1) > 16*1024 {
+		t.Fatalf("expected trimmed1 <= 16 KiB, got %d", len(trimmed1))
+	}
+	var parsed1 map[string]any
+	if err := json.Unmarshal(trimmed1, &parsed1); err != nil {
+		t.Fatalf("trimmed1 must remain valid JSON: %v", err)
+	}
+	if _, hasTools := parsed1["tools"]; hasTools {
+		t.Fatalf("expected tools stripped from trimmed payload")
+	}
+	if !strings.Contains(string(trimmed1), "请检查 mozia-erp 的渲染代码") {
+		t.Fatalf("expected user prompt preserved after stripping tools")
+	}
+
+	// Case 2: Massive multi-turn input > maxBytes keeps valid JSON, opening turn, and newest tail turn.
+	msgs := make([]map[string]any, 0, 30)
+	msgs = append(msgs, map[string]any{"role": "user", "content": "OPENING_PROMPT_ANCHOR"})
+	for i := 0; i < 28; i++ {
+		msgs = append(msgs, map[string]any{
+			"role":    "assistant",
+			"content": fmt.Sprintf("turn-%d %s", i, strings.Repeat("x", 1500)),
+		})
+	}
+	msgs = append(msgs, map[string]any{"role": "user", "content": "LATEST_TURN_ANCHOR"})
+	raw2, _ := json.Marshal(map[string]any{
+		"model":    "gpt-6.3-astra",
+		"messages": msgs,
+	})
+	trimmed2 := trimTelemetryRequestJSON(raw2, 12*1024)
+	if len(trimmed2) > 12*1024 {
+		t.Fatalf("expected trimmed2 <= 12 KiB, got %d", len(trimmed2))
+	}
+	var parsed2 map[string]any
+	if err := json.Unmarshal(trimmed2, &parsed2); err != nil {
+		t.Fatalf("trimmed2 must remain valid JSON: %v", err)
+	}
+	s2 := string(trimmed2)
+	if !strings.Contains(s2, "OPENING_PROMPT_ANCHOR") || !strings.Contains(s2, "LATEST_TURN_ANCHOR") {
+		t.Fatalf("expected both opening and latest turns preserved in valid JSON: %s", s2[:min(400, len(s2))])
 	}
 }
 

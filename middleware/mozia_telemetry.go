@@ -1272,7 +1272,13 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 		if captureLevel == "" {
 			captureLevel = "prompt_and_reply"
 		}
-		reqBytes := captureRequestBodyBounded(c, cfg.MaxBodyBytes, captureLevel != "metrics_only")
+		rawReqBytes := captureRequestBodyBounded(c, cfg.MaxBodyBytes, captureLevel != "metrics_only")
+		reqMeta := parseTelemetryRequestMeta(rawReqBytes, c.Request.URL.Path)
+		var reqBytes []byte
+		if captureLevel != "metrics_only" && len(rawReqBytes) > 0 {
+			reqBytes = trimTelemetryRequestJSON(rawReqBytes, cfg.MaxBodyBytes)
+		}
+		rawReqBytes = nil
 
 		protocol := inferTelemetryProtocol(c.Request.URL.Path)
 		tee := newMoziaResponseTee(c.Writer, started, protocol, cfg.MaxBodyBytes, captureLevel == "prompt_and_reply")
@@ -1285,7 +1291,6 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 		if status == 0 {
 			status = http.StatusOK
 		}
-		reqMeta := parseTelemetryRequestMeta(reqBytes, c.Request.URL.Path)
 
 		reqID := c.GetString(common.RequestIdKey)
 		if reqID == "" {
@@ -1571,10 +1576,127 @@ func captureRequestBodyBounded(c *gin.Context, maxBytes int, scrubImages bool) [
 	if scrubImages {
 		data = leanTelemetryJSON(data)
 	}
-	if len(data) > maxBytes {
-		data = data[:maxBytes]
-	}
 	return data
+}
+
+// trimTelemetryRequestJSON strips bulky tool schemas (already recorded in tools_configured) and,
+// when the body still exceeds maxBytes, trims oversized instructions and middle conversation turns
+// so the shipped RequestBody ALWAYS remains valid JSON parseable by Mozia ERP.
+func trimTelemetryRequestJSON(raw []byte, maxBytes int) []byte {
+	if len(raw) == 0 || maxBytes <= 0 {
+		return raw
+	}
+	hasTools := bytes.Contains(raw, []byte(`"tools"`)) || bytes.Contains(raw, []byte(`"functions"`))
+	if len(raw) <= maxBytes && !hasTools {
+		return raw
+	}
+
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		if len(raw) <= maxBytes {
+			return raw
+		}
+		return truncateUTF8Bytes(raw, maxBytes)
+	}
+
+	// Step 1: Drop tool/function JSON schemas (ERP only stores tools_configured=yes|no).
+	delete(obj, "tools")
+	delete(obj, "functions")
+	if out, err := json.Marshal(obj); err == nil && len(out) <= maxBytes {
+		return out
+	}
+
+	// Step 2: Cap long top-level instructions/system strings (ERP stores up to 4000 chars per system block).
+	const sysCap = 6000
+	for _, key := range []string{"instructions", "system"} {
+		if rawVal, ok := obj[key]; ok && len(rawVal) > sysCap {
+			var s string
+			if json.Unmarshal(rawVal, &s) == nil && len(s) > sysCap {
+				if clipped, err := json.Marshal(truncateString(s, sysCap)); err == nil {
+					obj[key] = clipped
+				}
+			}
+		}
+	}
+	if out, err := json.Marshal(obj); err == nil && len(out) <= maxBytes {
+		return out
+	}
+
+	// Step 3: Preserve opening turns (for session inference) + most recent turns in input/messages/contents.
+	for _, listKey := range []string{"input", "messages", "contents"} {
+		rawList, ok := obj[listKey]
+		if !ok {
+			continue
+		}
+		var items []json.RawMessage
+		if json.Unmarshal(rawList, &items) != nil || len(items) == 0 {
+			continue
+		}
+		// Measure base overhead without this array.
+		obj[listKey] = json.RawMessage("[]")
+		baseBytes, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		budget := maxBytes - len(baseBytes) - 64
+		if budget < 1024 {
+			budget = 1024
+		}
+
+		// Keep up to first 2 non-huge head items + newest tail items fitting inside budget.
+		var kept []json.RawMessage
+		used := 0
+		headCount := 0
+		for i := 0; i < len(items) && i < 2; i++ {
+			if len(items[i]) <= budget/3 {
+				kept = append(kept, items[i])
+				used += len(items[i]) + 1
+				headCount++
+			}
+		}
+		var tail []json.RawMessage
+		for i := len(items) - 1; i >= headCount; i-- {
+			itemSize := len(items[i]) + 1
+			if used+itemSize > budget {
+				if len(tail) == 0 {
+					// Ensure at least the newest turn survives even if slightly large
+					if itemSize <= budget {
+						tail = append(tail, items[i])
+					}
+				}
+				break
+			}
+			tail = append(tail, items[i])
+			used += itemSize
+		}
+		// Reverse tail back into chronological order
+		for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
+			tail[l], tail[r] = tail[r], tail[l]
+		}
+		kept = append(kept, tail...)
+		if encoded, err := json.Marshal(kept); err == nil {
+			obj[listKey] = encoded
+		}
+		if out, err := json.Marshal(obj); err == nil && len(out) <= maxBytes {
+			return out
+		}
+	}
+
+	// Final fallback: keep model + previous_response_id + minimal latest item if still oversized.
+	if out, err := json.Marshal(obj); err == nil {
+		if len(out) <= maxBytes {
+			return out
+		}
+		return truncateUTF8Bytes(out, maxBytes)
+	}
+	return truncateUTF8Bytes(raw, maxBytes)
+}
+
+func truncateUTF8Bytes(b []byte, maxBytes int) []byte {
+	if len(b) <= maxBytes {
+		return b
+	}
+	return []byte(truncateString(string(b), maxBytes))
 }
 
 type streamBlockAcc struct {

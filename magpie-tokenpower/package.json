@@ -1,15 +1,27 @@
 {
   "name": "magpie-tokenpower",
-  "version": "0.4.0",
-  "private": true,
-  "description": "TokenPower model provider for Magpie",
+  "version": "0.5.0",
+  "description": "TokenPower model provider plugin for Magpie (OpenAI, Anthropic, Gemini multi-protocol relay)",
+  "license": "MIT",
+  "homepage": "https://tokenpower.link",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MoziaVerse/mozia-tokenpower.git",
+    "directory": "magpie-tokenpower"
+  },
   "type": "module",
   "main": "./index.mjs",
   "files": ["index.mjs", "telemetry.mjs", "README.md"],
+  "engines": { "node": ">=18" },
+  "publishConfig": { "access": "public" },
   "scripts": { "test": "node --test index.test.mjs" },
-  "keywords": ["magpie-plugin", "opencode-plugin", "tokenpower"],
+  "keywords": ["magpie-plugin", "opencode-plugin", "tokenpower", "mozia"],
   "magpie": {
     "name": "TokenPower",
-    "icon": "https://tokenpower.link/tokenpower-logo-v3.png"
+    "icon": "https://tokenpower.link/tokenpower-logo-v3.png",
+    "summary": {
+      "en": "TokenPower unified AI relay provider for Magpie (GPT, Claude, Gemini, DeepSeek & more)",
+      "zh": "TokenPower 统一大模型网关供应商插件（支持 OpenAI / Claude / Gemini 多协议直通）"
+    }
   }
 }

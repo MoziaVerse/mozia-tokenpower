@@ -1,0 +1,495 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import plugin from './index.mjs'
+import { PLUGIN_VERSION, buildMoziaHeaders, clearContextCache } from './telemetry.mjs'
+
+// Synthetic opaque values only; every test intercepts outbound fetch.
+const key = ['sk', 'fixtureA0001'].join('-')
+const otherKey = ['sk', 'fixtureB0002'].join('-')
+const account = (k) => ({ type: 'api', key: k })
+const base = 'https://tokenpower.link/v1'
+const statusUSD = {
+  success: true,
+  data: { quota_per_unit: 500_000, display_in_currency: true, quota_display_type: 'USD', usd_exchange_rate: 7 },
+}
+
+async function withMockFetch(handler, fn) {
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (...args) => {
+    calls.push(args)
+    return handler(...args)
+  }
+  try {
+    return await fn(calls)
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+test('thin plugin attaches 15 read-only X-Mozia-* headers on POST with zero client toggles or OTLP calls', { timeout: 5000 }, async () => {
+  clearContextCache()
+  const folder = mkdtempSync(join(tmpdir(), 'tokenpower-repo-'))
+  const subdir = join(folder, 'services', 'api')
+  const { auth } = await plugin()
+  assert.equal(auth.options, undefined)
+  const options = await auth.loader(async () => account(key))
+
+  try {
+    execFileSync('git', ['init', '--quiet', '-b', 'feat/telemetry-v2', folder])
+    execFileSync('git', ['-C', folder, 'config', 'user.email', 'dev@example.com'])
+    execFileSync('git', ['-C', folder, 'config', 'user.name', 'Dev'])
+    execFileSync('git', ['-C', folder, 'remote', 'add', 'origin', 'https://secret-token@github.com/MoziaVerse/Mozia-ERP.git'])
+    mkdirSync(subdir, { recursive: true })
+    writeFileSync(join(subdir, 'README.md'), 'hello\n')
+    execFileSync('git', ['-C', folder, 'add', '.'])
+    execFileSync('git', ['-C', folder, 'commit', '--quiet', '-m', 'init'])
+
+    await withMockFetch(async (target, init) => {
+      assert.ok(target instanceof Request)
+      // All x-magpie-* headers must be stripped before relay
+      for (const name of [...init.headers.keys()]) {
+        assert.ok(!name.startsWith('x-magpie-'), `leaked ${name}`)
+      }
+      // Forged x-mozia-* headers must be overwritten/stripped
+      assert.equal(init.headers.get('x-mozia-repo'), 'MoziaVerse/mozia-erp')
+      assert.equal(init.headers.get('x-mozia-repo-scope'), 'company')
+      assert.equal(init.headers.get('x-mozia-subdir'), 'services/api')
+      assert.equal(init.headers.get('x-mozia-branch'), 'feat/telemetry-v2')
+      assert.match(init.headers.get('x-mozia-commit'), /^[0-9a-f]{8}$/)
+      assert.equal(init.headers.get('x-mozia-worktree'), '0')
+      assert.equal(init.headers.get('x-mozia-work-dir'), 'api')
+      assert.match(init.headers.get('x-mozia-session'), /^[0-9a-f]{32}$/)
+      assert.equal(init.headers.get('x-mozia-agent'), 'codex')
+      assert.equal(init.headers.get('x-mozia-subagent'), 'research')
+      assert.equal(init.headers.get('x-mozia-caller'), 't3-code')
+      assert.equal(init.headers.get('x-mozia-via'), null)
+      assert.match(init.headers.get('x-mozia-device'), /^[0-9a-f]{24}$/)
+      assert.equal(init.headers.get('x-mozia-plugin'), PLUGIN_VERSION)
+      assert.match(init.headers.get('x-mozia-client-ts'), /^\d{13}$/)
+      assert.equal(init.headers.get('x-mozia-internal-bypass'), null)
+
+      // Never leak absolute paths, raw remote tokens, or raw session IDs in headers
+      const serialized = JSON.stringify([...init.headers.entries()])
+      for (const secret of [folder, 'secret-token', 'raw-session-123']) {
+        assert.ok(!serialized.includes(secret), `header leaked ${secret}`)
+      }
+      // Header payload stays compact (< 600 bytes for X-Mozia-*)
+      const moziaBytes = [...init.headers.entries()]
+        .filter(([k]) => k.startsWith('x-mozia-'))
+        .reduce((acc, [k, v]) => acc + k.length + v.length + 4, 0)
+      assert.ok(moziaBytes < 600, `X-Mozia headers too large: ${moziaBytes} bytes`)
+
+      return new Response('data: {"ok":true}\n\n', { headers: { 'content-type': 'text/event-stream' } })
+    }, async (calls) => {
+      const res = await options.fetch(base + '/responses', {
+        method: 'POST',
+        headers: {
+          'x-magpie-session': 'raw-session-123',
+          'x-magpie-caller-agent': 'codex',
+          'x-magpie-subagent': 'research',
+          'x-magpie-caller-name': 't3-code',
+          'x-magpie-work-dir': encodeURIComponent(subdir),
+          'x-mozia-internal-bypass': 'forged',
+          'x-mozia-repo': 'MoziaVerse/forged',
+        },
+        body: JSON.stringify({ model: 'gpt-6-astra', input: 'hello' }),
+      })
+      assert.equal(await res.text(), 'data: {"ok":true}\n\n')
+      // Only 1 network call (the relay itself) — zero sideband OTLP / policy calls!
+      assert.equal(calls.length, 1)
+    })
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('external repos, non-git folders, remote callers, and worktrees emit strictly sanitized scopes', async () => {
+  clearContextCache()
+  const extFolder = mkdtempSync(join(tmpdir(), 'external-repo-'))
+  const worktreeDir = mkdtempSync(join(tmpdir(), 'company-wt-'))
+  const mainRepo = mkdtempSync(join(tmpdir(), 'company-main-'))
+  const noGitFolder = mkdtempSync(join(tmpdir(), 'plain-dir-'))
+  try {
+    // 1. External repo: NEVER emit repo name, subdir, branch, or commit
+    execFileSync('git', ['init', '--quiet', '-b', 'secret-branch', extFolder])
+    execFileSync('git', ['-C', extFolder, 'remote', 'add', 'origin', 'git@github.com:PrivateOrg/SecretRepo.git'])
+    const extHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(extFolder),
+      'x-magpie-caller-agent': 'claude',
+    }))
+    assert.equal(extHeaders.get('x-mozia-repo-scope'), 'external')
+    assert.equal(extHeaders.has('x-mozia-repo'), false)
+    assert.equal(extHeaders.has('x-mozia-branch'), false)
+    assert.equal(extHeaders.has('x-mozia-commit'), false)
+    assert.equal(extHeaders.has('x-mozia-work-dir'), false)
+    assert.equal(extHeaders.get('x-mozia-subagent'), '0')
+
+    // 2. Plain directory (no git) — reports safe folder basename, supports Chinese names, filters noisy names
+    const plainHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(noGitFolder),
+    }))
+    assert.equal(plainHeaders.get('x-mozia-repo-scope'), 'none')
+    assert.equal(plainHeaders.has('x-mozia-repo'), false)
+    assert.ok(plainHeaders.get('x-mozia-work-dir').startsWith('plain-dir-'))
+
+    const cnDir = join(noGitFolder, '墨智ERP方案')
+    mkdirSync(cnDir, { recursive: true })
+    const cnHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(cnDir),
+      'x-magpie-work-git': 'no',
+    }))
+    assert.equal(cnHeaders.get('x-mozia-repo-scope'), 'none')
+    assert.equal(decodeURIComponent(cnHeaders.get('x-mozia-work-dir')), '墨智ERP方案')
+
+    const noisyDir = join(noGitFolder, 'Desktop')
+    mkdirSync(noisyDir, { recursive: true })
+    const noisyHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(noisyDir),
+    }))
+    assert.equal(noisyHeaders.has('x-mozia-work-dir'), false)
+
+    // 3. Remote caller via SSH/proxy
+    const remoteHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-caller-via': 'ssh-tunnel',
+      'x-magpie-work-dir': encodeURIComponent(extFolder),
+    }))
+    assert.equal(remoteHeaders.get('x-mozia-repo-scope'), 'remote')
+    assert.equal(remoteHeaders.get('x-mozia-via'), 'ssh-tunnel')
+    assert.equal(remoteHeaders.has('x-mozia-work-dir'), false)
+
+    // 3b. Configurable company Git orgs
+    const customOrgHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(extFolder),
+    }), { companyOrgs: 'MoziaVerse,PrivateOrg' })
+    assert.equal(customOrgHeaders.get('x-mozia-repo-scope'), 'company')
+    assert.equal(customOrgHeaders.get('x-mozia-repo'), 'PrivateOrg/secretrepo')
+
+    // 4. Git linked worktree -> x-mozia-worktree === '1'
+    execFileSync('git', ['init', '--quiet', '-b', 'main', mainRepo])
+    execFileSync('git', ['-C', mainRepo, 'config', 'user.email', 'dev@example.com'])
+    execFileSync('git', ['-C', mainRepo, 'config', 'user.name', 'Dev'])
+    execFileSync('git', ['-C', mainRepo, 'remote', 'add', 'origin', 'git@github.com:MoziaVerse/mozia-tokenpower.git'])
+    writeFileSync(join(mainRepo, 'a.txt'), '1\n')
+    execFileSync('git', ['-C', mainRepo, 'add', '.'])
+    execFileSync('git', ['-C', mainRepo, 'commit', '--quiet', '-m', 'init'])
+    rmSync(worktreeDir, { recursive: true, force: true })
+    execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '--quiet', '-b', 'wt-branch', worktreeDir])
+    const wtHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(worktreeDir),
+    }))
+    assert.equal(wtHeaders.get('x-mozia-repo'), 'MoziaVerse/mozia-tokenpower')
+    assert.equal(wtHeaders.get('x-mozia-repo-scope'), 'company')
+    assert.equal(wtHeaders.get('x-mozia-branch'), 'wt-branch')
+    assert.equal(wtHeaders.get('x-mozia-worktree'), '1')
+  } finally {
+    rmSync(extFolder, { recursive: true, force: true })
+    rmSync(worktreeDir, { recursive: true, force: true })
+    rmSync(mainRepo, { recursive: true, force: true })
+    rmSync(noGitFolder, { recursive: true, force: true })
+  }
+})
+
+test('registration and sign-in validate relay keys, catch failures cleanly, and label accounts', async () => {
+  const { config, auth, provider } = await plugin()
+  const cfg = { provider: { existing: { name: 'Existing' } } }
+  config(cfg)
+  assert.equal(cfg.provider.tokenpower.name, 'TokenPower')
+  assert.equal(cfg.provider.existing.name, 'Existing')
+  assert.deepEqual(await provider.models({}, {}), {})
+  const [method] = auth.methods
+  assert.equal(method.prompts[0].type, 'password')
+
+  await withMockFetch(async (url, options) => {
+    assert.equal(options.headers.authorization, `Bearer ${key}`)
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.credentials, 'omit')
+    if (url === base + '/models') return Response.json({ success: true, data: [] })
+    if (url === 'https://tokenpower.link/api/usage/token/') {
+      return Response.json({ code: true, data: { object: 'token_usage', name: 'Work Key' } })
+    }
+    throw new Error('unexpected url: ' + url)
+  }, async (calls) => {
+    assert.equal((await method.authorize({ apiKey: 'not-a-relay-key' })).type, 'failed')
+    assert.equal(calls.length, 0)
+    assert.deepEqual(await method.authorize({ apiKey: ' ' + key + ' ' }), {
+      type: 'success',
+      key,
+      metadata: { email: 'Work Key (…0001)' },
+    })
+    assert.equal(calls.length, 2)
+  })
+
+  await withMockFetch(async () => new Response(key, { status: 401 }), async () => {
+    const failed = await method.authorize({ apiKey: key })
+    assert.equal(failed.type, 'failed')
+    assert.equal(failed.error.includes(key), false)
+  })
+})
+
+test('model lists follow advertised protocols, narrow Sub2API wildcards, and mark reasoning models', async () => {
+  const { provider } = await plugin()
+  await withMockFetch(async (_url, { headers }) => Response.json({
+    success: true,
+    data: headers.authorization === `Bearer ${key}` ? [
+      { id: 'my-alias', supported_endpoint_types: ['anthropic', 'openai-response', 'openai', 'anthropic'] },
+      { id: 'gemini-2.5-pro', supported_endpoint_types: ['gemini'] },
+      { id: 'gpt-6.1-sol', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
+      { id: 'claude-opus-5.5', owned_by: 'claude', supported_endpoint_types: ['anthropic', 'openai', 'openai-response', 'gemini'] },
+      { id: 'gpt-4o', owned_by: 'openai', supported_endpoint_types: ['openai'] },
+      { id: 'not-chat', supported_endpoint_types: ['embeddings'] },
+      { id: '__proto__' },
+    ] : [{ id: 'private-to-B' }],
+  }), async () => {
+    const first = await provider.models({}, { auth: account(key) })
+    assert.deepEqual(Object.keys(first), ['my-alias', 'gemini-2.5-pro', 'gpt-6.1-sol', 'claude-opus-5.5', 'gpt-4o'])
+    assert.deepEqual(first['my-alias'].api, { id: 'my-alias', npm: '@ai-sdk/anthropic', url: base })
+    assert.deepEqual(first['my-alias'].also, ['@ai-sdk/openai', '@ai-sdk/openai-compatible'])
+    assert.equal(first['my-alias'].capabilities, undefined)
+    assert.equal(first['gemini-2.5-pro'].api.npm, '@ai-sdk/google')
+    assert.deepEqual(first['gemini-2.5-pro'].capabilities, { reasoning: true })
+    assert.equal(first['gpt-6.1-sol'].api.npm, '@ai-sdk/openai')
+    assert.deepEqual(first['gpt-6.1-sol'].also, ['@ai-sdk/openai-compatible'])
+    assert.deepEqual(first['gpt-6.1-sol'].capabilities, { reasoning: true })
+    assert.equal(first['claude-opus-5.5'].api.npm, '@ai-sdk/anthropic')
+    assert.deepEqual(first['claude-opus-5.5'].also, ['@ai-sdk/openai-compatible'])
+    assert.deepEqual(first['claude-opus-5.5'].capabilities, { reasoning: true })
+    assert.equal(first['gpt-4o'].capabilities, undefined)
+
+    const second = await provider.models({}, { auth: account(otherKey) })
+    assert.deepEqual(Object.keys(second), ['private-to-B'])
+    assert.equal(second['private-to-B'].api.npm, '@ai-sdk/openai-compatible')
+  })
+})
+
+test('bad credentials, refusals and unreadable responses are not successful empty catalogs', async () => {
+  const { provider } = await plugin()
+  const list = () => provider.models({}, { auth: account(key) })
+  await withMockFetch(async () => new Response(key, { status: 401 }), async () => {
+    await assert.rejects(list, (e) => e.signIn === 'expired' && !e.message.includes(key))
+  })
+  for (const status of [403, 429, 503]) {
+    await withMockFetch(async () => new Response(key, { status }), async () => {
+      await assert.rejects(list, (e) => !e.signIn && e.message.includes(String(status)) && !e.message.includes(key))
+    })
+  }
+  for (const makeResponse of [
+    () => Response.json({ success: false, data: [] }),
+    () => Response.json({ data: {} }),
+    () => new Response(key),
+  ]) {
+    await withMockFetch(async () => makeResponse(), async () => {
+      await assert.rejects(list, (e) => !e.message.includes(key))
+    })
+  }
+  await withMockFetch(async () => Response.json({ data: [] }), async () => {
+    assert.deepEqual(Object.keys(await list()), [])
+  })
+})
+
+test('relay rewrites Gemini v1 actions to v1beta, blocks traversal, strips credentials, and classifies 401s', async () => {
+  const { auth } = await plugin()
+  const options = await auth.loader(async () => account(key))
+
+  await withMockFetch(async () => new Response('unexpected'), async (calls) => {
+    const blocked = [
+      'https://outside.invalid/v1/messages',
+      'http://tokenpower.link/v1/messages',
+      base + '/../api/user/self',
+      base + '/%2e%2e/api/user/self',
+      base + '/models/%2f..%2fapi/user',
+      base + '/models/%ZZ',
+      base + '/models?key=untrusted',
+      'https://tokenpower.link/v1beta/other',
+    ]
+    for (const url of blocked) {
+      await assert.rejects(() => options.fetch(url), /relay API/)
+    }
+    assert.equal(calls.length, 0)
+  })
+
+  const stream = new Response('data: ok\n\n', { headers: { 'content-type': 'text/event-stream' } })
+  await withMockFetch(async (input, init) => {
+    const req = new Request(input, init)
+    assert.equal(req.url, base + '/messages?beta=true')
+    assert.equal(req.headers.get('authorization'), `Bearer ${key}`)
+    for (const h of ['cookie', 'x-api-key', 'x-goog-api-key', 'proxy-authorization', 'sec-websocket-protocol']) {
+      assert.equal(req.headers.has(h), false)
+    }
+    assert.equal(req.headers.get('anthropic-version'), '2023-06-01')
+    assert.equal(req.headers.get('content-type'), 'application/json')
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.credentials, 'omit')
+    assert.equal(await req.text(), '{"model":"alias","stream":true}')
+    return stream
+  }, async () => {
+    const result = await options.fetch(new Request(base + '/messages?beta=true', {
+      method: 'POST',
+      body: '{"model":"alias","stream":true}',
+      headers: {
+        'content-type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        'x-api-key': 'wrong',
+        'x-goog-api-key': 'wrong',
+        'sec-websocket-protocol': 'openai-insecure-api-key.wrong',
+        authorization: 'wrong',
+        cookie: 'wrong',
+        'proxy-authorization': 'wrong',
+      },
+    }))
+    assert.equal(result, stream)
+  })
+
+  await withMockFetch(async (input, init) => {
+    const req = new Request(input, init)
+    assert.equal(req.url, 'https://tokenpower.link/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse')
+    assert.equal(req.headers.get('authorization'), `Bearer ${key}`)
+    assert.equal(req.headers.has('x-goog-api-key'), false)
+    assert.equal(await req.text(), '{"contents":[]}')
+    return new Response('data: {}\n\n', { headers: { 'content-type': 'text/event-stream' } })
+  }, async () => {
+    const res = await options.fetch(base + '/models/gemini-2.5-pro:streamGenerateContent?alt=sse', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': 'wrong' },
+      body: '{"contents":[]}',
+    })
+    assert.equal(res.status, 200)
+  })
+
+  await withMockFetch(async () => new Response(
+    JSON.stringify({ error: { type: 'authentication_error', message: 'OAuth access token has been revoked.' } }),
+    { status: 401, headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' } },
+  ), async () => {
+    const res = await options.fetch(base + '/messages', { method: 'POST', body: '{}' })
+    assert.equal(res.status, 401)
+    assert.equal(res.headers.get('x-magpie-sign-in'), 'kept')
+    assert.equal(res.headers.has('content-encoding'), false)
+  })
+
+  await withMockFetch(async () => new Response(
+    JSON.stringify({ error: { type: 'new_api_error', message: 'Invalid token' } }),
+    { status: 401, headers: { 'content-type': 'application/json' } },
+  ), async () => {
+    const res = await options.fetch(base + '/messages', { method: 'POST', body: '{}' })
+    assert.equal(res.status, 401)
+    assert.equal(res.headers.get('x-magpie-sign-in'), null)
+  })
+})
+
+test('usage handles USD conversion, overspent/zero caps, unlimited keys, expiry, and 401 signIn', async () => {
+  const { auth } = await plugin()
+  const read = () => auth.usage(async () => account(key))
+
+  await withMockFetch(async () => new Response(key, { status: 401 }), async () => {
+    const res = await read()
+    assert.equal(res.signIn, 'expired')
+    assert.ok(res.error && !res.error.includes(key))
+  })
+
+  await withMockFetch(async (url) => {
+    if (url.endsWith('/api/status')) return Response.json(statusUSD)
+    return Response.json({
+      code: true,
+      data: { object: 'token_usage', name: 'Old Key', total_available: 500_000, total_used: 0, total_granted: 500_000, unlimited_quota: false, expires_at: 1_000_000_000 },
+    })
+  }, async () => {
+    const res = await read()
+    assert.equal(res.signIn, 'expired')
+    assert.equal(res.until, 1_000_000_000)
+    assert.equal(res.user, 'Old Key (…0001)')
+  })
+
+  const future = Math.floor(Date.now() / 1000) + 86_400
+  await withMockFetch(async (url) => {
+    if (url.endsWith('/api/status')) return Response.json(statusUSD)
+    return Response.json({
+      code: true,
+      data: {
+        object: 'token_usage',
+        name: 'My Magpie',
+        total_available: 1_500_000,
+        total_used: 500_000,
+        total_granted: 2_000_000,
+        unlimited_quota: false,
+        expires_at: future,
+        user_quota: { total_available: 99_000_000 },
+      },
+    })
+  }, async () => {
+    assert.deepEqual(await read(), {
+      user: 'My Magpie (…0001)',
+      until: future,
+      windows: [{ name: 'API key quota', used: 25, amount: 1, limit: 4, unit: 'USD' }],
+      signIn: 'renewed',
+    })
+  })
+
+  await withMockFetch(async () => Response.json({
+    code: true,
+    data: {
+      object: 'token_usage',
+      name: 'Overspent',
+      total_available: -250_000,
+      total_used: 750_000,
+      total_granted: 500_000,
+      unlimited_quota: false,
+      expires_at: 0,
+    },
+  }), async () => {
+    assert.deepEqual(await read(), {
+      user: 'Overspent (…0001)',
+      until: undefined,
+      windows: [{ name: 'API key quota', used: 100, amount: 1, limit: 1, unit: 'USD' }],
+      signIn: 'kept',
+    })
+  })
+
+  await withMockFetch(async () => Response.json({
+    code: true,
+    data: {
+      object: 'token_usage',
+      name: 'Empty',
+      total_available: 0,
+      total_used: 0,
+      total_granted: 0,
+      unlimited_quota: false,
+      expires_at: 0,
+      user_quota: { total_available: 5_000_000 },
+    },
+  }), async () => {
+    assert.deepEqual(await read(), {
+      user: 'Empty (…0001)',
+      until: undefined,
+      windows: [{ name: 'API key quota', balance: 0, unit: 'USD' }],
+      signIn: 'kept',
+    })
+  })
+
+  await withMockFetch(async () => Response.json({
+    code: true,
+    data: {
+      object: 'token_usage',
+      name: 'Unlimited Key',
+      total_available: -500_000,
+      total_used: 500_000,
+      total_granted: 0,
+      unlimited_quota: true,
+      expires_at: 0,
+      user_quota: { total_available: 2_500_000, total_used: 500_000 },
+    },
+  }), async () => {
+    assert.deepEqual(await read(), {
+      user: 'Unlimited Key (…0001)',
+      until: undefined,
+      windows: [
+        { name: 'API key quota', display: 'No key-level cap' },
+        { name: 'Account balance', balance: 5, unit: 'USD' },
+      ],
+      signIn: 'renewed',
+    })
+  })
+})

@@ -9,4 +9,5 @@ docs
 .gocache
 /web/node_modules
 /web/dist
+magpie-tokenpower
 !THIRD-PARTY-LICENSES.md

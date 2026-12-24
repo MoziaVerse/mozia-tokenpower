@@ -1,0 +1,2294 @@
+package middleware
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/gin-gonic/gin"
+)
+
+type moziaReqCtxKey struct{}
+
+const (
+	moziaBypassSkewSec   = int64(300)
+	moziaMaxRawReadBytes = 2 << 20 // 2 MiB raw read ceiling before streaming base64 scrub
+)
+
+// Native client session headers matching Magpie's battle-tested sessionHeaders list.
+// Read passively without stripping so upstream providers keep seeing native headers.
+var moziaNativeSessionHeaders = []string{
+	"x-claude-code-session-id",
+	"x-opencode-session",
+	"x-session-affinity",
+	"x-session-id",
+	"session_id",
+	"session-id",
+	"x-conversation-id",
+	"x-deepseek-harness-session-id",
+}
+
+func getMoziaClientContext(r *http.Request) (MoziaClientContext, bool) {
+	if r == nil {
+		return MoziaClientContext{}, false
+	}
+	v := r.Context().Value(moziaReqCtxKey{})
+	if v == nil {
+		return MoziaClientContext{}, false
+	}
+	mc, ok := v.(MoziaClientContext)
+	return mc, ok
+}
+
+func setMoziaClientContext(c *gin.Context, mc MoziaClientContext) {
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), moziaReqCtxKey{}, mc))
+}
+
+var (
+	moziaProjectTagRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	moziaGeminiPathRe = regexp.MustCompile(`/models/([^/:]+):`)
+)
+
+// MoziaClientContext holds the 15 read-only X-Mozia-* headers (plus passively observed native
+// session/subagent hints) extracted before all X-Mozia-* headers are stripped prior to upstream relay.
+type MoziaClientContext struct {
+	Repo           string `json:"repo,omitempty"`
+	RepoScope      string `json:"repo_scope,omitempty"`
+	Subdir         string `json:"subdir,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	Commit         string `json:"commit,omitempty"`
+	Worktree       string `json:"worktree,omitempty"`
+	WorkDir        string `json:"work_dir,omitempty"`
+	Session        string `json:"session,omitempty"`
+	NativeSession  string `json:"native_session,omitempty"`
+	Agent          string `json:"agent,omitempty"`
+	NativeAgent    string `json:"native_agent,omitempty"`
+	Subagent       string `json:"subagent,omitempty"`
+	NativeSubagent string `json:"native_subagent,omitempty"`
+	Caller         string `json:"caller,omitempty"`
+	Via            string `json:"via,omitempty"`
+	Device         string `json:"device,omitempty"`
+	Plugin         string `json:"plugin,omitempty"`
+	ClientTs       int64  `json:"client_ts,omitempty"`
+	URLProjectTag  string `json:"url_project_tag,omitempty"`
+	InternalBypass string `json:"-"`
+}
+
+// MoziaCapturedPart is one normalized streaming output block (text, thinking, tool_use, tool_result, error).
+type MoziaCapturedPart struct {
+	Role     string `json:"role,omitempty"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name,omitempty"`
+	CallID   string `json:"call_id,omitempty"`
+	Text     string `json:"text,omitempty"`
+	IsError  bool   `json:"is_error,omitempty"`
+	CutChars int    `json:"cut_chars,omitempty"`
+}
+
+// MoziaPolicyEntry mirrors a single enabled row from ERP's TokenPower Telemetry Key whitelist.
+type MoziaPolicyEntry struct {
+	KeyID          string `json:"key_id"`
+	Fingerprint    string `json:"fingerprint"`
+	MemberCode     string `json:"member_code"`
+	CaptureLevel   string `json:"capture_level"` // metrics_only | user_prompt | prompt_and_reply
+	DefaultProject string `json:"default_project,omitempty"`
+}
+
+type moziaPolicySnapshot struct {
+	entries map[string]MoziaPolicyEntry
+}
+
+// MoziaTelemetryEvent is shipped asynchronously from TokenPower gateway to Mozia ERP receiver.
+type MoziaTelemetryEvent struct {
+	TraceID         string              `json:"trace_id"`
+	SpanID          string              `json:"span_id"`
+	RequestID       string              `json:"request_id,omitempty"`
+	ResponseID      string              `json:"response_id,omitempty"`
+	KeyFingerprint  string              `json:"key_fingerprint"`
+	KeyID           string              `json:"key_id,omitempty"`
+	MemberCode      string              `json:"member_code,omitempty"`
+	CaptureLevel    string              `json:"capture_level,omitempty"`
+	DefaultProject  string              `json:"default_project,omitempty"`
+	Path            string              `json:"path"`
+	Protocol        string              `json:"protocol"`
+	Model           string              `json:"model"`
+	ResponseMode    string              `json:"response_mode"`
+	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
+	ToolsConfigured string              `json:"tools_configured,omitempty"`
+	StartedAtMS     int64               `json:"started_at_ms"`
+	EndedAtMS       int64               `json:"ended_at_ms"`
+	FirstTextMS     *int64              `json:"first_text_ms,omitempty"`
+	HTTPStatus      int                 `json:"http_status"`
+	ErrorType       string              `json:"error_type,omitempty"`
+	InputTokens     *int64              `json:"input_tokens,omitempty"`
+	OutputTokens    *int64              `json:"output_tokens,omitempty"`
+	CachedTokens    *int64              `json:"cached_tokens,omitempty"`
+	ReasoningTokens *int64              `json:"reasoning_tokens,omitempty"`
+	Context         MoziaClientContext  `json:"context"`
+	RequestBody     string              `json:"request_body,omitempty"`
+	ResponseText    string              `json:"response_text,omitempty"`
+	ResponseBody    string              `json:"response_body,omitempty"`
+	ResponseParts   []MoziaCapturedPart `json:"response_parts,omitempty"`
+	approxBytes     int64
+}
+
+// MoziaTelemetryStats exposes live operational metrics for the TokenPower gateway admin UI.
+type MoziaTelemetryStats struct {
+	Enabled             bool   `json:"enabled"`
+	IngestURLConfigured bool   `json:"ingest_url_configured"`
+	PolicyURLConfigured bool   `json:"policy_url_configured"`
+	SecretConfigured    bool   `json:"secret_configured"`
+	QueueDepth          int    `json:"queue_depth"`
+	QueueCapacity       int    `json:"queue_capacity"`
+	QueueBytes          int64  `json:"queue_bytes"`
+	MaxQueueBytes       int64  `json:"max_queue_bytes"`
+	WhitelistCount      int    `json:"whitelist_count"`
+	EnqueuedTotal       int64  `json:"enqueued_total"`
+	SentTotal           int64  `json:"sent_total"`
+	DroppedTotal        int64  `json:"dropped_total"`
+	DegradedTotal       int64  `json:"degraded_total"`
+	FailedTotal         int64  `json:"failed_total"`
+	BypassedTotal       int64  `json:"bypassed_total"`
+	ReplayedTotal       int64  `json:"replayed_total"`
+	SpoolFiles          int    `json:"spool_files"`
+	SpoolBytes          int64  `json:"spool_bytes"`
+	SpoolDroppedTotal   int64  `json:"spool_dropped_total"`
+	LastPolicySyncAt    int64  `json:"last_policy_sync_at"`
+	LastPolicyError     string `json:"last_policy_error"`
+	LastSendAt          int64  `json:"last_send_at"`
+	LastSendError       string `json:"last_send_error"`
+}
+
+// MoziaTelemetryRuntime encapsulates the policy cache, bounded queue, ordered disk spool, and async batch shipper.
+type MoziaTelemetryRuntime struct {
+	getSetting func() system_setting.MoziaTelemetrySetting
+	httpClient *http.Client
+
+	policyCache atomic.Pointer[moziaPolicySnapshot]
+
+	queueMu    sync.RWMutex
+	queue      chan *MoziaTelemetryEvent
+	queueBytes atomic.Int64
+
+	startOnce   sync.Once
+	started     atomic.Bool
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	shipperDone chan struct{}
+
+	spool             *moziaDiskSpool
+	alerter           *moziaAlertDeduper
+	retryBackoffs     []time.Duration
+	replayBaseBackoff time.Duration
+	policyFailSince   atomic.Int64
+
+	enqueuedTotal     atomic.Int64
+	sentTotal         atomic.Int64
+	droppedTotal      atomic.Int64
+	degradedTotal     atomic.Int64
+	failedTotal       atomic.Int64
+	bypassedTotal     atomic.Int64
+	replayedTotal     atomic.Int64
+	spoolDroppedTotal atomic.Int64
+
+	metaMu           sync.RWMutex
+	lastPolicySyncAt int64
+	lastPolicyError  string
+	lastSendAt       int64
+	lastSendError    string
+}
+
+var (
+	defaultMoziaTelemetryMu      sync.Mutex
+	defaultMoziaTelemetryRuntime *MoziaTelemetryRuntime
+)
+
+// DefaultMoziaTelemetry returns the process-wide runtime singleton.
+func DefaultMoziaTelemetry() *MoziaTelemetryRuntime {
+	defaultMoziaTelemetryMu.Lock()
+	defer defaultMoziaTelemetryMu.Unlock()
+	if defaultMoziaTelemetryRuntime == nil {
+		defaultMoziaTelemetryRuntime = NewMoziaTelemetryRuntime(system_setting.GetMoziaTelemetrySetting, nil)
+	}
+	return defaultMoziaTelemetryRuntime
+}
+
+// StartMoziaTelemetry starts background policy sync and batch shipping goroutines.
+func StartMoziaTelemetry() {
+	DefaultMoziaTelemetry().Start()
+}
+
+// NewMoziaTelemetryRuntime constructs an isolated runtime (used in both production and unit tests).
+func NewMoziaTelemetryRuntime(getSetting func() system_setting.MoziaTelemetrySetting, client *http.Client) *MoziaTelemetryRuntime {
+	if getSetting == nil {
+		getSetting = system_setting.GetMoziaTelemetrySetting
+	}
+	cfg := getSetting()
+	qSize := cfg.QueueSize
+	if qSize <= 0 {
+		qSize = 256
+	}
+	timeoutMS := cfg.HTTPTimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 8000
+	}
+	if client == nil {
+		client = &http.Client{
+			Timeout: time.Duration(timeoutMS) * time.Millisecond,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	rt := &MoziaTelemetryRuntime{
+		getSetting:        getSetting,
+		httpClient:        client,
+		queue:             make(chan *MoziaTelemetryEvent, qSize),
+		stopCh:            make(chan struct{}),
+		shipperDone:       make(chan struct{}),
+		spool:             newMoziaDiskSpool(),
+		alerter:           newMoziaAlertDeduper(15 * time.Minute),
+		retryBackoffs:     []time.Duration{500 * time.Millisecond, 2 * time.Second, 5 * time.Second},
+		replayBaseBackoff: 10 * time.Second,
+	}
+	initial := map[string]MoziaPolicyEntry{}
+	if cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" {
+		if entries, savedAt, err := loadPolicySnapshot(cfg.SpoolDir); err == nil && len(entries) > 0 {
+			for _, entry := range entries {
+				if entry.Fingerprint != "" {
+					if entry.CaptureLevel == "" {
+						entry.CaptureLevel = "prompt_and_reply"
+					}
+					initial[entry.Fingerprint] = entry
+				}
+			}
+			rt.lastPolicySyncAt = savedAt
+		}
+	}
+	rt.policyCache.Store(&moziaPolicySnapshot{entries: initial})
+	return rt
+}
+
+// Start launches the background policy refresher and batch exporter idempotently.
+func (r *MoziaTelemetryRuntime) Start() {
+	r.startOnce.Do(func() {
+		r.started.Store(true)
+		go r.policyLoop()
+		go r.shipperLoop()
+	})
+}
+
+// Shutdown signals background loops to stop and waits up to timeout for queued telemetry
+// to flush (or spill cleanly to disk spool on outage) before process exit.
+func (r *MoziaTelemetryRuntime) Shutdown(timeout time.Duration) {
+	r.stopOnce.Do(func() {
+		close(r.stopCh)
+	})
+	if !r.started.Load() {
+		return
+	}
+	if timeout <= 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-r.shipperDone:
+	case <-timer.C:
+	}
+}
+
+// Stop terminates background loops gracefully (primarily for tests).
+func (r *MoziaTelemetryRuntime) Stop() {
+	r.Shutdown(2 * time.Second)
+}
+
+// SetPolicyForTest replaces the in-memory whitelist cache directly in tests.
+func (r *MoziaTelemetryRuntime) SetPolicyForTest(entries []MoziaPolicyEntry) {
+	m := make(map[string]MoziaPolicyEntry, len(entries))
+	for _, entry := range entries {
+		if entry.Fingerprint != "" {
+			m[entry.Fingerprint] = entry
+		}
+	}
+	r.policyCache.Store(&moziaPolicySnapshot{entries: m})
+}
+
+func (r *MoziaTelemetryRuntime) lookupPolicy(fingerprint string) (MoziaPolicyEntry, bool) {
+	snap := r.policyCache.Load()
+	if snap == nil || len(snap.entries) == 0 {
+		return MoziaPolicyEntry{}, false
+	}
+	entry, ok := snap.entries[fingerprint]
+	return entry, ok
+}
+
+// ComputeMoziaKeyFingerprint computes SHA256(SHA256("mozia-telemetry-v1:sk-" + bareKey)),
+// matching ERP's TokenPower Telemetry Key.fingerprint verbatim.
+func ComputeMoziaKeyFingerprint(rawKey string) string {
+	k := strings.TrimSpace(rawKey)
+	k = strings.TrimPrefix(k, "sk-")
+	if idx := strings.IndexByte(k, '-'); idx > 0 {
+		k = k[:idx]
+	}
+	if k == "" {
+		return ""
+	}
+	stage1 := sha256.Sum256([]byte("mozia-telemetry-v1:sk-" + k))
+	stage1Hex := hex.EncodeToString(stage1[:])
+	stage2 := sha256.Sum256([]byte(stage1Hex))
+	return hex.EncodeToString(stage2[:])
+}
+
+func hashNativeSession(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > 128 {
+		trimmed = trimmed[:128]
+	}
+	sum := sha256.Sum256([]byte("mozia-native-session-v1:" + trimmed))
+	return "nat_" + hex.EncodeToString(sum[:])[:28]
+}
+
+// SignMoziaInternalBypass produces a signed X-Mozia-Internal-Bypass header value for anti-loop #2.
+func SignMoziaInternalBypass(secret string, now time.Time) string {
+	ts := strconv.FormatInt(now.Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("mozia-bypass-v1:" + ts))
+	return ts + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyMoziaInternalBypass validates the HMAC signature and timestamp window (±5 min).
+func VerifyMoziaInternalBypass(headerVal, secret string, now time.Time) bool {
+	if headerVal == "" || secret == "" {
+		return false
+	}
+	tsStr, sigHex, ok := strings.Cut(strings.TrimSpace(headerVal), ".")
+	if !ok || tsStr == "" || len(sigHex) != 64 {
+		return false
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return false
+	}
+	delta := now.Unix() - ts
+	if delta < -moziaBypassSkewSec || delta > moziaBypassSkewSec {
+		return false
+	}
+	sigBytes, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("mozia-bypass-v1:" + tsStr))
+	return hmac.Equal(sigBytes, mac.Sum(nil))
+}
+
+// SyncPolicyOnce fetches the active whitelist from Mozia ERP and atomically swaps the cache.
+// On network/ERP failure, the previous cache snapshot is preserved intact.
+func (r *MoziaTelemetryRuntime) SyncPolicyOnce(ctx context.Context) error {
+	cfg := r.getSetting()
+	if !cfg.Enabled || cfg.PolicyURL == "" || cfg.TelemetrySecret == "" {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.HTTPTimeoutMS)*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cfg.PolicyURL, nil)
+	if err != nil {
+		r.recordPolicyError(err.Error())
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.TelemetrySecret)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		r.recordPolicyError(err.Error())
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errMsg := fmt.Sprintf("policy sync HTTP %d", resp.StatusCode)
+		r.recordPolicyError(errMsg)
+		return fmt.Errorf("%s", errMsg)
+	}
+
+	var payload struct {
+		Keys []MoziaPolicyEntry `json:"keys"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
+		r.recordPolicyError(err.Error())
+		return err
+	}
+
+	next := make(map[string]MoziaPolicyEntry, len(payload.Keys))
+	normalized := make([]MoziaPolicyEntry, 0, len(payload.Keys))
+	for _, entry := range payload.Keys {
+		if entry.Fingerprint != "" {
+			if entry.CaptureLevel == "" {
+				entry.CaptureLevel = "prompt_and_reply"
+			}
+			next[entry.Fingerprint] = entry
+			normalized = append(normalized, entry)
+		}
+	}
+	r.policyCache.Store(&moziaPolicySnapshot{entries: next})
+	if cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" {
+		_ = savePolicySnapshot(cfg.SpoolDir, normalized)
+	}
+
+	r.policyFailSince.Store(0)
+	r.metaMu.Lock()
+	r.lastPolicySyncAt = time.Now().Unix()
+	r.lastPolicyError = ""
+	r.metaMu.Unlock()
+	return nil
+}
+
+func (r *MoziaTelemetryRuntime) recordPolicyError(msg string) {
+	now := time.Now().Unix()
+	r.metaMu.Lock()
+	r.lastPolicyError = truncateString(msg, 240)
+	r.metaMu.Unlock()
+
+	if r.policyFailSince.CompareAndSwap(0, now) {
+		return
+	}
+	if since := r.policyFailSince.Load(); since > 0 && now-since >= 300 {
+		cfg := r.getSetting()
+		r.alerter.Notify(
+			cfg.AlertWebhookURL,
+			"policy_sync_failed",
+			"ERP 白名单策略连续同步失败超过 5 分钟",
+			fmt.Sprintf("最近错误: %s（已继续沿用旧白名单快照采集）", truncateString(msg, 180)),
+		)
+	}
+}
+
+func (r *MoziaTelemetryRuntime) policyLoop() {
+	_ = r.SyncPolicyOnce(context.Background())
+	for {
+		cfg := r.getSetting()
+		interval := time.Duration(cfg.PolicyRefreshSeconds) * time.Second
+		timer := time.NewTimer(interval)
+		select {
+		case <-r.stopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+			_ = r.SyncPolicyOnce(context.Background())
+		}
+	}
+}
+
+func estimateEventBytes(evt *MoziaTelemetryEvent) int64 {
+	if evt == nil {
+		return 0
+	}
+	n := int64(512 + len(evt.RequestBody) + len(evt.ResponseBody) + len(evt.ResponseText))
+	for i := range evt.ResponseParts {
+		n += int64(64 + len(evt.ResponseParts[i].Text) + len(evt.ResponseParts[i].Name) + len(evt.ResponseParts[i].CallID))
+	}
+	return n
+}
+
+func stripEventBodies(evt *MoziaTelemetryEvent) bool {
+	if evt == nil {
+		return false
+	}
+	hadBody := evt.RequestBody != "" || evt.ResponseBody != "" || evt.ResponseText != "" || len(evt.ResponseParts) > 0
+	if !hadBody {
+		return false
+	}
+	evt.RequestBody = ""
+	evt.ResponseBody = ""
+	evt.ResponseText = ""
+	evt.ResponseParts = nil
+	evt.CaptureLevel = "metrics_only"
+	return true
+}
+
+func effectiveMaxQueueBytes(cfg system_setting.MoziaTelemetrySetting) int64 {
+	if cfg.MaxQueueBytes > 0 {
+		return int64(cfg.MaxQueueBytes)
+	}
+	return 32 * 1024 * 1024
+}
+
+func effectiveMaxBatchBytes(cfg system_setting.MoziaTelemetrySetting) int64 {
+	if cfg.MaxBatchBytes > 0 {
+		return int64(cfg.MaxBatchBytes)
+	}
+	return 4 * 1024 * 1024
+}
+
+// Enqueue places an event into the bounded queue without blocking.
+// Above 70% queue count or byte watermark, bulky prompt/reply bodies are stripped first to preserve
+// 100% accurate token/latency metrics before ever dropping events at 100%.
+func (r *MoziaTelemetryRuntime) Enqueue(evt *MoziaTelemetryEvent) bool {
+	if evt == nil {
+		return false
+	}
+	cfg := r.getSetting()
+	maxBytes := effectiveMaxQueueBytes(cfg)
+
+	r.queueMu.RLock()
+	q := r.queue
+	r.queueMu.RUnlock()
+
+	qLen := len(q)
+	qCap := cap(q)
+	curBytes := r.queueBytes.Load()
+	evBytes := estimateEventBytes(evt)
+
+	// High-water graceful degradation (>= 70% count or bytes): preserve metrics, drop bulky text.
+	highWaterCount := qCap >= 4 && (qLen+1)*10 >= qCap*7
+	highWaterBytes := maxBytes > 0 && (curBytes+evBytes)*10 >= maxBytes*7
+	if highWaterCount || highWaterBytes {
+		if stripEventBodies(evt) {
+			evBytes = estimateEventBytes(evt)
+			r.degradedTotal.Add(1)
+			r.alerter.Notify(
+				cfg.AlertWebhookURL,
+				"queue_high_water_degraded",
+				"遥测内存队列超 70% 高水位，已自动剥离正文保指标",
+				fmt.Sprintf("当前队列: %d/%d 条, 内存: %.1f/%.1f MiB", qLen, qCap, float64(curBytes)/(1024*1024), float64(maxBytes)/(1024*1024)),
+			)
+		}
+	}
+
+	if maxBytes > 0 && curBytes+evBytes > maxBytes {
+		r.droppedTotal.Add(1)
+		r.alerter.Notify(
+			cfg.AlertWebhookURL,
+			"queue_dropped",
+			"遥测内存队列达到上限，发生事件丢弃",
+			fmt.Sprintf("当前队列: %d/%d 条, 内存: %.1f/%.1f MiB, 累计丢弃: %d", qLen, qCap, float64(curBytes)/(1024*1024), float64(maxBytes)/(1024*1024), r.droppedTotal.Load()),
+		)
+		return false
+	}
+
+	evt.approxBytes = evBytes
+	select {
+	case q <- evt:
+		r.queueBytes.Add(evBytes)
+		r.enqueuedTotal.Add(1)
+		return true
+	default:
+		r.droppedTotal.Add(1)
+		r.alerter.Notify(
+			cfg.AlertWebhookURL,
+			"queue_dropped",
+			"遥测内存队列已满，发生事件丢弃",
+			fmt.Sprintf("当前队列: %d/%d 条, 累计丢弃: %d", qLen, qCap, r.droppedTotal.Load()),
+		)
+		return false
+	}
+}
+
+func (r *MoziaTelemetryRuntime) releaseQueuedBytes(evt *MoziaTelemetryEvent) {
+	if evt == nil || evt.approxBytes <= 0 {
+		return
+	}
+	if r.queueBytes.Add(-evt.approxBytes) < 0 {
+		r.queueBytes.Store(0)
+	}
+}
+
+type moziaDeliveryStatus int
+
+const (
+	deliveryOK moziaDeliveryStatus = iota
+	deliveryRetryableErr
+	deliveryPermanentErr
+)
+
+func compressTelemetryBatch(batch []*MoziaTelemetryEvent) ([]byte, error) {
+	raw, err := json.Marshal(struct {
+		Events []*MoziaTelemetryEvent `json:"events"`
+	}{Events: batch})
+	if err != nil {
+		return nil, err
+	}
+	var gzBuf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gz.Write(raw); err != nil {
+		_ = gz.Close()
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return gzBuf.Bytes(), nil
+}
+
+func (r *MoziaTelemetryRuntime) postCompressedBatch(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte) (moziaDeliveryStatus, string) {
+	timeoutMS := cfg.HTTPTimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 8000
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.IngestURL, bytes.NewReader(gzData))
+	if err != nil {
+		return deliveryPermanentErr, err.Error()
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.TelemetrySecret)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return deliveryRetryableErr, err.Error()
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return deliveryOK, ""
+	}
+	errMsg := fmt.Sprintf("ingest HTTP %d", resp.StatusCode)
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return deliveryRetryableErr, errMsg
+	}
+	return deliveryPermanentErr, errMsg
+}
+
+func (r *MoziaTelemetryRuntime) sleepOrStop(d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-r.stopCh:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (r *MoziaTelemetryRuntime) sendCompressedWithRetry(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte) (moziaDeliveryStatus, string) {
+	status, errMsg := r.postCompressedBatch(ctx, cfg, gzData)
+	if status != deliveryRetryableErr {
+		return status, errMsg
+	}
+	for _, backoff := range r.retryBackoffs {
+		if !r.sleepOrStop(backoff) {
+			return deliveryRetryableErr, errMsg
+		}
+		if ctx.Err() != nil {
+			return deliveryRetryableErr, errMsg
+		}
+		status, errMsg = r.postCompressedBatch(ctx, cfg, gzData)
+		if status != deliveryRetryableErr {
+			return status, errMsg
+		}
+	}
+	return deliveryRetryableErr, errMsg
+}
+
+func (r *MoziaTelemetryRuntime) writeToSpool(cfg system_setting.MoziaTelemetrySetting, gzData []byte, eventCount int) bool {
+	if !cfg.SpoolEnabled || strings.TrimSpace(cfg.SpoolDir) == "" {
+		return false
+	}
+	evicted, err := r.spool.WriteBatch(cfg.SpoolDir, int64(cfg.SpoolMaxBytes), gzData, eventCount)
+	if err != nil {
+		r.recordSendError("spool write failed: " + err.Error())
+		return false
+	}
+	if evicted > 0 {
+		r.spoolDroppedTotal.Add(evicted)
+	}
+	files, bytesUsed := r.spool.Stats(cfg.SpoolDir)
+	maxBytes := int64(cfg.SpoolMaxBytes)
+	if maxBytes <= 0 {
+		maxBytes = 80 * 1024 * 1024
+	}
+	if bytesUsed*10 >= maxBytes*7 {
+		r.alerter.Notify(
+			cfg.AlertWebhookURL,
+			"spool_high_water",
+			"遥测磁盘 Spool 水位超过 70%",
+			fmt.Sprintf("积压文件: %d 个, 已用: %.1f/%.1f MiB, 轮转丢弃事件: %d", files, float64(bytesUsed)/(1024*1024), float64(maxBytes)/(1024*1024), r.spoolDroppedTotal.Load()),
+		)
+	}
+	return true
+}
+
+func (r *MoziaTelemetryRuntime) shipperLoop() {
+	defer close(r.shipperDone)
+
+	var replayBackoff time.Duration
+	var nextReplayAt time.Time
+
+	for {
+		cfg := r.getSetting()
+		flushInterval := time.Duration(cfg.FlushIntervalMS) * time.Millisecond
+		if flushInterval <= 0 {
+			flushInterval = 2 * time.Second
+		}
+		batchSize := cfg.BatchSize
+		if batchSize <= 0 {
+			batchSize = 20
+		}
+		maxBatchBytes := effectiveMaxBatchBytes(cfg)
+
+		r.queueMu.RLock()
+		q := r.queue
+		r.queueMu.RUnlock()
+
+		spoolActive := cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" && r.spool.HasFiles(cfg.SpoolDir)
+
+		// If spool has pending files and backoff elapsed, replay oldest file first (strict FIFO ordering).
+		if spoolActive && (nextReplayAt.IsZero() || !time.Now().Before(nextReplayAt)) {
+			ok, errMsg := r.replayOneSpoolFile(cfg)
+			if ok {
+				replayBackoff = 0
+				nextReplayAt = time.Time{}
+				// Interleave draining live queue into spool tail so RAM never fills while replaying.
+				if len(q) > 0 {
+					batch := r.drainBatchNonBlocking(q, batchSize, maxBatchBytes)
+					if len(batch) > 0 {
+						r.spoolOrSendBatch(cfg, batch, true)
+					}
+				}
+				continue
+			}
+			if errMsg != "" {
+				if replayBackoff <= 0 {
+					replayBackoff = r.replayBaseBackoff
+					if replayBackoff <= 0 {
+						replayBackoff = 10 * time.Second
+					}
+				} else {
+					replayBackoff *= 2
+					if replayBackoff > 60*time.Second {
+						replayBackoff = 60 * time.Second
+					}
+				}
+				nextReplayAt = time.Now().Add(replayBackoff)
+			}
+		}
+
+		batch := make([]*MoziaTelemetryEvent, 0, batchSize)
+		var batchBytes int64
+
+		if spoolActive {
+			waitDur := time.Until(nextReplayAt)
+			if waitDur < 50*time.Millisecond {
+				waitDur = 50 * time.Millisecond
+			}
+			replayTimer := time.NewTimer(waitDur)
+			select {
+			case <-r.stopCh:
+				replayTimer.Stop()
+				r.drainOnShutdown(q)
+				return
+			case first := <-q:
+				replayTimer.Stop()
+				r.releaseQueuedBytes(first)
+				batch = append(batch, first)
+				batchBytes += first.approxBytes
+			case <-replayTimer.C:
+				continue
+			}
+		} else {
+			select {
+			case <-r.stopCh:
+				r.drainOnShutdown(q)
+				return
+			case first := <-q:
+				r.releaseQueuedBytes(first)
+				batch = append(batch, first)
+				batchBytes += first.approxBytes
+			}
+		}
+
+		timer := time.NewTimer(flushInterval)
+	collect:
+		for len(batch) < batchSize && batchBytes < maxBatchBytes {
+			select {
+			case <-r.stopCh:
+				timer.Stop()
+				if len(batch) > 0 {
+					r.flushBatchForShutdown(cfg, batch, spoolActive)
+				}
+				r.drainOnShutdown(q)
+				return
+			case evt := <-q:
+				r.releaseQueuedBytes(evt)
+				batch = append(batch, evt)
+				batchBytes += evt.approxBytes
+			case <-timer.C:
+				break collect
+			}
+		}
+		timer.Stop()
+
+		if len(batch) > 0 {
+			spooled := r.spoolOrSendBatch(cfg, batch, spoolActive)
+			if spooled && nextReplayAt.IsZero() {
+				base := r.replayBaseBackoff
+				if base <= 0 {
+					base = 10 * time.Second
+				}
+				replayBackoff = base
+				nextReplayAt = time.Now().Add(replayBackoff)
+			}
+		}
+	}
+}
+
+func (r *MoziaTelemetryRuntime) drainBatchNonBlocking(q chan *MoziaTelemetryEvent, maxCount int, maxBytes int64) []*MoziaTelemetryEvent {
+	batch := make([]*MoziaTelemetryEvent, 0, maxCount)
+	var bytesAcc int64
+	for len(batch) < maxCount && bytesAcc < maxBytes {
+		select {
+		case evt := <-q:
+			r.releaseQueuedBytes(evt)
+			batch = append(batch, evt)
+			bytesAcc += evt.approxBytes
+		default:
+			return batch
+		}
+	}
+	return batch
+}
+
+// spoolOrSendBatch sends a live batch (or appends to spool tail when spool is active to preserve
+// strict chronological ordering for session prefix diffing). Returns true if written to spool.
+func (r *MoziaTelemetryRuntime) spoolOrSendBatch(cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent, spoolActive bool) bool {
+	if !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" {
+		return false
+	}
+	gzData, err := compressTelemetryBatch(batch)
+	if err != nil {
+		r.failedTotal.Add(int64(len(batch)))
+		r.recordSendError(err.Error())
+		return false
+	}
+	if spoolActive {
+		if r.writeToSpool(cfg, gzData, len(batch)) {
+			return true
+		}
+		r.failedTotal.Add(int64(len(batch)))
+		return false
+	}
+
+	status, errMsg := r.sendCompressedWithRetry(context.Background(), cfg, gzData)
+	switch status {
+	case deliveryOK:
+		r.sentTotal.Add(int64(len(batch)))
+		r.metaMu.Lock()
+		r.lastSendAt = time.Now().Unix()
+		r.lastSendError = ""
+		r.metaMu.Unlock()
+		return false
+	case deliveryRetryableErr:
+		r.recordSendError(errMsg)
+		if r.writeToSpool(cfg, gzData, len(batch)) {
+			r.alerter.Notify(
+				cfg.AlertWebhookURL,
+				"erp_delivery_spooled",
+				"ERP 遥测接收端不可达，已切换至本地磁盘 Spool 暂存",
+				fmt.Sprintf("错误: %s（本批 %d 条已安全落盘，ERP 恢复后自动按序重放）", truncateString(errMsg, 180), len(batch)),
+			)
+			return true
+		}
+		r.failedTotal.Add(int64(len(batch)))
+		r.alerter.Notify(
+			cfg.AlertWebhookURL,
+			"erp_delivery_failed",
+			"ERP 遥测推送失败且未启用磁盘缓冲，发生丢数",
+			fmt.Sprintf("错误: %s, 累计失败: %d", truncateString(errMsg, 180), r.failedTotal.Load()),
+		)
+		return false
+	default:
+		// Permanent 4xx error: do not retry and do not poison the spool.
+		r.failedTotal.Add(int64(len(batch)))
+		r.recordSendError(errMsg)
+		r.alerter.Notify(
+			cfg.AlertWebhookURL,
+			"erp_delivery_permanent_error",
+			"ERP 遥测推送返回永久性 4xx 错误",
+			fmt.Sprintf("错误: %s（请检查共享密钥或协议版本，累计失败: %d）", truncateString(errMsg, 180), r.failedTotal.Load()),
+		)
+		return false
+	}
+}
+
+func (r *MoziaTelemetryRuntime) replayOneSpoolFile(cfg system_setting.MoziaTelemetrySetting) (bool, string) {
+	if !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" {
+		return false, ""
+	}
+	oldest, _, _, err := r.spool.PeekOldest(cfg.SpoolDir)
+	if err != nil || oldest == nil {
+		return false, ""
+	}
+	gzData, err := os.ReadFile(oldest.Path)
+	if err != nil {
+		_ = r.spool.Remove(oldest.Path)
+		return true, ""
+	}
+	status, errMsg := r.postCompressedBatch(context.Background(), cfg, gzData)
+	switch status {
+	case deliveryOK:
+		_ = r.spool.Remove(oldest.Path)
+		r.sentTotal.Add(int64(oldest.EventCount))
+		r.replayedTotal.Add(int64(oldest.EventCount))
+		r.metaMu.Lock()
+		r.lastSendAt = time.Now().Unix()
+		r.lastSendError = ""
+		r.metaMu.Unlock()
+		return true, ""
+	case deliveryPermanentErr:
+		_ = r.spool.Remove(oldest.Path)
+		r.failedTotal.Add(int64(oldest.EventCount))
+		r.recordSendError("spool poison dropped: " + errMsg)
+		return true, ""
+	default:
+		r.recordSendError(errMsg)
+		return false, errMsg
+	}
+}
+
+func (r *MoziaTelemetryRuntime) flushBatchForShutdown(cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent, spoolActive bool) {
+	if len(batch) == 0 || !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" {
+		return
+	}
+	gzData, err := compressTelemetryBatch(batch)
+	if err != nil {
+		r.failedTotal.Add(int64(len(batch)))
+		return
+	}
+	if !spoolActive {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		status, errMsg := r.postCompressedBatch(ctx, cfg, gzData)
+		cancel()
+		if status == deliveryOK {
+			r.sentTotal.Add(int64(len(batch)))
+			r.metaMu.Lock()
+			r.lastSendAt = time.Now().Unix()
+			r.lastSendError = ""
+			r.metaMu.Unlock()
+			return
+		}
+		if status == deliveryPermanentErr {
+			r.failedTotal.Add(int64(len(batch)))
+			r.recordSendError(errMsg)
+			return
+		}
+	}
+	if !r.writeToSpool(cfg, gzData, len(batch)) {
+		r.failedTotal.Add(int64(len(batch)))
+	}
+}
+
+func (r *MoziaTelemetryRuntime) drainOnShutdown(q chan *MoziaTelemetryEvent) {
+	cfg := r.getSetting()
+	batchSize := cfg.BatchSize
+	if batchSize <= 0 {
+		batchSize = 20
+	}
+	maxBatchBytes := effectiveMaxBatchBytes(cfg)
+	spoolActive := cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" && r.spool.HasFiles(cfg.SpoolDir)
+	for {
+		batch := r.drainBatchNonBlocking(q, batchSize, maxBatchBytes)
+		if len(batch) == 0 {
+			return
+		}
+		r.flushBatchForShutdown(cfg, batch, spoolActive)
+		if !spoolActive && cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" {
+			spoolActive = r.spool.HasFiles(cfg.SpoolDir)
+		}
+	}
+}
+
+func (r *MoziaTelemetryRuntime) recordSendError(msg string) {
+	r.metaMu.Lock()
+	r.lastSendError = truncateString(msg, 240)
+	r.metaMu.Unlock()
+}
+
+// Stats returns a thread-safe operational snapshot for the TokenPower gateway admin UI.
+func (r *MoziaTelemetryRuntime) Stats() MoziaTelemetryStats {
+	cfg := r.getSetting()
+	snap := r.policyCache.Load()
+	wlCount := 0
+	if snap != nil {
+		wlCount = len(snap.entries)
+	}
+	r.queueMu.RLock()
+	qLen := len(r.queue)
+	qCap := cap(r.queue)
+	r.queueMu.RUnlock()
+
+	spoolFiles, spoolBytes := 0, int64(0)
+	if cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" {
+		spoolFiles, spoolBytes = r.spool.Stats(cfg.SpoolDir)
+	}
+
+	r.metaMu.RLock()
+	lastSyncAt := r.lastPolicySyncAt
+	lastPolicyErr := r.lastPolicyError
+	lastSendAt := r.lastSendAt
+	lastSendErr := r.lastSendError
+	r.metaMu.RUnlock()
+
+	return MoziaTelemetryStats{
+		Enabled:             cfg.Enabled,
+		IngestURLConfigured: cfg.IngestURL != "",
+		PolicyURLConfigured: cfg.PolicyURL != "",
+		SecretConfigured:    cfg.TelemetrySecret != "",
+		QueueDepth:          qLen,
+		QueueCapacity:       qCap,
+		QueueBytes:          r.queueBytes.Load(),
+		MaxQueueBytes:       effectiveMaxQueueBytes(cfg),
+		WhitelistCount:      wlCount,
+		EnqueuedTotal:       r.enqueuedTotal.Load(),
+		SentTotal:           r.sentTotal.Load(),
+		DroppedTotal:        r.droppedTotal.Load(),
+		DegradedTotal:       r.degradedTotal.Load(),
+		FailedTotal:         r.failedTotal.Load(),
+		BypassedTotal:       r.bypassedTotal.Load(),
+		ReplayedTotal:       r.replayedTotal.Load(),
+		SpoolFiles:          spoolFiles,
+		SpoolBytes:          spoolBytes,
+		SpoolDroppedTotal:   r.spoolDroppedTotal.Load(),
+		LastPolicySyncAt:    lastSyncAt,
+		LastPolicyError:     lastPolicyErr,
+		LastSendAt:          lastSendAt,
+		LastSendError:       lastSendErr,
+	}
+}
+
+func extractNativeSessionHeader(hdr http.Header) (string, string) {
+	for _, name := range moziaNativeSessionHeaders {
+		if v := strings.TrimSpace(hdr.Get(name)); v != "" {
+			inferredAgent := ""
+			switch name {
+			case "x-claude-code-session-id":
+				inferredAgent = "claude"
+			case "x-opencode-session":
+				inferredAgent = "opencode"
+			case "x-conversation-id":
+				inferredAgent = "workbuddy"
+			case "x-deepseek-harness-session-id":
+				inferredAgent = "dsh"
+			}
+			return hashNativeSession(v), inferredAgent
+		}
+	}
+	return "", ""
+}
+
+func inferNativeAgentFromUA(hdr http.Header) string {
+	ua := strings.ToLower(strings.TrimSpace(hdr.Get("User-Agent")))
+	switch {
+	case strings.Contains(ua, "claude-cli"), strings.Contains(ua, "claude-code"):
+		return "claude"
+	case strings.Contains(ua, "codex"):
+		return "codex"
+	case strings.Contains(ua, "opencode"):
+		return "opencode"
+	case strings.Contains(ua, "cursor"):
+		return "cursor"
+	case strings.Contains(ua, "workbuddy"), strings.Contains(ua, "codebuddy"):
+		return "workbuddy"
+	case strings.Contains(ua, "curl"):
+		return "curl"
+	case strings.Contains(ua, "python"), strings.Contains(ua, "openai-python"), strings.Contains(ua, "anthropic-python"):
+		return "python-sdk"
+	case strings.Contains(ua, "openai-node"), strings.Contains(ua, "anthropic-typescript"), strings.Contains(ua, "node"):
+		return "node-sdk"
+	default:
+		return ""
+	}
+}
+
+// MoziaContextCaptureAndStrip extracts all 15 X-Mozia-* context headers + X-Mozia-Internal-Bypass
+// (and passively inspects native client session headers) into Gin context, then IMMEDIATELY strips
+// every X-Mozia-* header before upstream relay.
+func MoziaContextCaptureAndStrip() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		hdr := c.Request.Header
+		// Preserve already-captured context on re-entrant engine.HandleContext (e.g. /p/:project/*proxyPath).
+		if _, ok := getMoziaClientContext(c.Request); ok {
+			stripMoziaHeaders(hdr)
+			c.Next()
+			return
+		}
+
+		ctx := MoziaClientContext{
+			Repo:           truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Repo")), 128),
+			RepoScope:      truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Repo-Scope")), 24),
+			Subdir:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Subdir")), 128),
+			Branch:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Branch")), 96),
+			Commit:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Commit")), 16),
+			Worktree:       truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Worktree")), 8),
+			WorkDir:        truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Work-Dir")), 256),
+			Session:        truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Session")), 64),
+			Agent:          truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Agent")), 64),
+			Subagent:       truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Subagent")), 64),
+			Caller:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Caller")), 64),
+			Via:            truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Via")), 64),
+			Device:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Device")), 64),
+			Plugin:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Plugin")), 32),
+			InternalBypass: strings.TrimSpace(hdr.Get("X-Mozia-Internal-Bypass")),
+		}
+		if rawTs := strings.TrimSpace(hdr.Get("X-Mozia-Client-Ts")); rawTs != "" {
+			if parsed, err := strconv.ParseInt(rawTs, 10, 64); err == nil && parsed > 0 {
+				ctx.ClientTs = parsed
+			}
+		}
+
+		// Passive native session/subagent fallback for non-Magpie clients (never stripped from upstream).
+		if ctx.Session == "" {
+			natSess, natAgent := extractNativeSessionHeader(hdr)
+			ctx.NativeSession = natSess
+			if ctx.Agent == "" {
+				if natAgent != "" {
+					ctx.NativeAgent = natAgent
+				} else {
+					ctx.NativeAgent = inferNativeAgentFromUA(hdr)
+				}
+			}
+		}
+		if ctx.Subagent == "" {
+			if rawSub := strings.TrimSpace(hdr.Get("x-claude-code-agent-id")); rawSub != "" {
+				ctx.NativeSubagent = truncateString(rawSub, 64)
+			}
+		}
+
+		// Strip EVERY X-Mozia-* header unconditionally so nothing leaks upstream.
+		stripMoziaHeaders(hdr)
+
+		setMoziaClientContext(c, ctx)
+		c.Next()
+	}
+}
+
+func stripMoziaHeaders(hdr http.Header) {
+	for name := range hdr {
+		if strings.HasPrefix(strings.ToLower(name), "x-mozia-") {
+			delete(hdr, name)
+		}
+	}
+}
+
+// MoziaProjectPrefixProxy rewrites /p/:project/v1/... and /p/:project/v1beta/...
+// to the canonical relay route while recording url_project_tag in request context.
+func MoziaProjectPrefixProxy(engine *gin.Engine) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		project := strings.TrimSpace(c.Param("project"))
+		proxyPath := c.Param("proxyPath")
+		if !moziaProjectTagRe.MatchString(project) ||
+			(!strings.HasPrefix(proxyPath, "/v1/") && !strings.HasPrefix(proxyPath, "/v1beta/")) {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+				"error": gin.H{"message": "Invalid project relay path", "type": "invalid_request_error"},
+			})
+			return
+		}
+		mc, _ := getMoziaClientContext(c.Request)
+		mc.URLProjectTag = project
+		setMoziaClientContext(c, mc)
+		c.Request.URL.Path = proxyPath
+		engine.HandleContext(c)
+		c.Abort()
+	}
+}
+
+// MoziaTelemetryCapture runs right after TokenAuth() on relay routes.
+// Non-whitelisted keys and bypassed internal calls incur near-zero overhead.
+func MoziaTelemetryCapture() gin.HandlerFunc {
+	return MoziaTelemetryCaptureWithRuntime(DefaultMoziaTelemetry())
+}
+
+// MoziaTelemetryCaptureWithRuntime returns the capture middleware bound to a specific runtime.
+func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Method != http.MethodPost || !isTelemetryRelayPath(c.Request.URL.Path) {
+			c.Next()
+			return
+		}
+		cfg := rt.getSetting()
+		if !cfg.Enabled {
+			c.Next()
+			return
+		}
+
+		clientCtx, _ := getMoziaClientContext(c.Request)
+
+		// Anti-Loop Safeguard #2: valid HMAC internal bypass skips capture completely.
+		if clientCtx.InternalBypass != "" && VerifyMoziaInternalBypass(clientCtx.InternalBypass, cfg.TelemetrySecret, time.Now()) {
+			rt.bypassedTotal.Add(1)
+			c.Next()
+			return
+		}
+
+		tokenKey := c.GetString("token_key")
+		fingerprint := ComputeMoziaKeyFingerprint(tokenKey)
+		if fingerprint == "" {
+			c.Next()
+			return
+		}
+		entry, ok := rt.lookupPolicy(fingerprint)
+		if !ok {
+			c.Next()
+			return
+		}
+
+		started := time.Now()
+		captureLevel := entry.CaptureLevel
+		if captureLevel == "" {
+			captureLevel = "prompt_and_reply"
+		}
+		reqBytes := captureRequestBodyBounded(c, cfg.MaxBodyBytes, captureLevel != "metrics_only")
+
+		protocol := inferTelemetryProtocol(c.Request.URL.Path)
+		tee := newMoziaResponseTee(c.Writer, started, protocol, cfg.MaxBodyBytes, captureLevel == "prompt_and_reply")
+		c.Writer = tee
+		c.Next()
+		tee.Finalize()
+
+		ended := time.Now()
+		status := tee.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		reqMeta := parseTelemetryRequestMeta(reqBytes, c.Request.URL.Path)
+
+		reqID := c.GetString(common.RequestIdKey)
+		if reqID == "" {
+			reqID = strings.TrimSpace(tee.Header().Get("X-Oneapi-Request-Id"))
+		}
+
+		errType := tee.errorType
+		if errType == "" && status >= 400 {
+			errType = "http_error"
+		}
+
+		evt := &MoziaTelemetryEvent{
+			TraceID:         randomHex(16),
+			SpanID:          randomHex(8),
+			RequestID:       truncateString(reqID, 96),
+			ResponseID:      truncateString(tee.responseID, 96),
+			KeyFingerprint:  fingerprint,
+			KeyID:           entry.KeyID,
+			MemberCode:      entry.MemberCode,
+			CaptureLevel:    captureLevel,
+			DefaultProject:  entry.DefaultProject,
+			Path:            c.Request.URL.Path,
+			Protocol:        protocol,
+			Model:           reqMeta.Model,
+			ResponseMode:    tee.responseMode(),
+			ReasoningEffort: reqMeta.ReasoningEffort,
+			ToolsConfigured: reqMeta.ToolsConfigured,
+			StartedAtMS:     started.UnixMilli(),
+			EndedAtMS:       ended.UnixMilli(),
+			FirstTextMS:     tee.firstTextMS,
+			HTTPStatus:      status,
+			ErrorType:       errType,
+			InputTokens:     tee.inputTokens,
+			OutputTokens:    tee.outputTokens,
+			CachedTokens:    tee.cachedTokens,
+			ReasoningTokens: tee.reasoningTokens,
+			Context:         clientCtx,
+		}
+		if captureLevel != "metrics_only" && len(reqBytes) > 0 {
+			evt.RequestBody = string(reqBytes)
+		}
+		if captureLevel == "prompt_and_reply" {
+			if tee.isSSE {
+				// Store exactly ONE authoritative reply payload matching ERP extract_response_parts precedence
+				// (eliminates 2x-3x duplicate memory/JSON/gzip overhead on low-spec gateway hosts).
+				if len(tee.responsesCompletedBody) > 0 {
+					evt.ResponseBody = string(tee.responsesCompletedBody)
+				} else if parts := tee.buildStreamParts(); len(parts) > 0 {
+					evt.ResponseParts = parts
+				} else if tee.replyText.Len() > 0 {
+					evt.ResponseText = tee.replyText.String()
+				}
+			} else if tee.jsonBuf.Len() > 0 {
+				evt.ResponseBody = tee.jsonBuf.String()
+			}
+		}
+
+		rt.Enqueue(evt)
+	}
+}
+
+func isTelemetryRelayPath(path string) bool {
+	if path == "/v1/responses" || path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/messages" {
+		return true
+	}
+	return (strings.HasPrefix(path, "/v1beta/models/") || strings.HasPrefix(path, "/v1/models/")) &&
+		strings.Contains(path, ":")
+}
+
+func inferTelemetryProtocol(path string) string {
+	switch {
+	case strings.HasPrefix(path, "/v1beta/models/"), strings.HasPrefix(path, "/v1/models/"):
+		return "gemini"
+	case strings.HasSuffix(path, "/responses"):
+		return "responses"
+	case strings.HasSuffix(path, "/messages"):
+		return "messages"
+	default:
+		return "completions"
+	}
+}
+
+type telemetryReqMeta struct {
+	Model           string
+	ReasoningEffort string
+	ToolsConfigured string
+}
+
+type telemetryReqMetaPayload struct {
+	Model           string          `json:"model"`
+	Tools           json.RawMessage `json:"tools"`
+	Functions       json.RawMessage `json:"functions"`
+	ReasoningEffort string          `json:"reasoning_effort"`
+	Reasoning       *struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
+	OutputConfig *struct {
+		Effort string `json:"effort"`
+	} `json:"output_config"`
+	GenerationConfig *struct {
+		ThinkingConfig *struct {
+			ThinkingLevel string `json:"thinkingLevel"`
+		} `json:"thinkingConfig"`
+	} `json:"generationConfig"`
+}
+
+func hasNonEmptyJSONArray(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 2 && trimmed[0] == '['
+}
+
+func parseTelemetryRequestMeta(reqBytes []byte, path string) telemetryReqMeta {
+	meta := telemetryReqMeta{Model: "unknown"}
+	if m := moziaGeminiPathRe.FindStringSubmatch(path); len(m) == 2 && m[1] != "" {
+		meta.Model = truncateString(m[1], 128)
+	}
+	if len(reqBytes) == 0 {
+		return meta
+	}
+	var payload telemetryReqMetaPayload
+	if err := json.Unmarshal(reqBytes, &payload); err != nil {
+		return meta
+	}
+	if model := strings.TrimSpace(payload.Model); model != "" {
+		meta.Model = truncateString(model, 128)
+	}
+	if hasNonEmptyJSONArray(payload.Tools) || hasNonEmptyJSONArray(payload.Functions) {
+		meta.ToolsConfigured = "yes"
+	} else {
+		meta.ToolsConfigured = "no"
+	}
+	var effort string
+	if payload.Reasoning != nil && payload.Reasoning.Effort != "" {
+		effort = payload.Reasoning.Effort
+	}
+	if effort == "" && payload.ReasoningEffort != "" {
+		effort = payload.ReasoningEffort
+	}
+	if effort == "" && payload.OutputConfig != nil && payload.OutputConfig.Effort != "" {
+		effort = payload.OutputConfig.Effort
+	}
+	if effort == "" && payload.GenerationConfig != nil && payload.GenerationConfig.ThinkingConfig != nil {
+		effort = payload.GenerationConfig.ThinkingConfig.ThinkingLevel
+	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		meta.ReasoningEffort = effort
+	}
+	return meta
+}
+
+// leanTelemetryJSON strips bulky inline base64 images/binary payloads BEFORE truncating
+// to maxBytes using a single-pass JSON string scanner (zero map[string]any tree allocation).
+func leanTelemetryJSON(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	if !bytes.Contains(raw, []byte("data:image/")) &&
+		!bytes.Contains(raw, []byte("data:audio/")) &&
+		!bytes.Contains(raw, []byte("data:application/pdf;base64,")) &&
+		!bytes.Contains(raw, []byte(`"base64"`)) &&
+		!bytes.Contains(raw, []byte(`"inlineData"`)) &&
+		!bytes.Contains(raw, []byte(`"inline_data"`)) {
+		return raw
+	}
+	return scrubInlineMediaRaw(raw)
+}
+
+func looksLikeBase64Payload(content []byte) bool {
+	sample := content
+	if len(sample) > 128 {
+		sample = sample[:128]
+	}
+	for _, b := range sample {
+		isB64 := (b >= 'A' && b <= 'Z') ||
+			(b >= 'a' && b <= 'z') ||
+			(b >= '0' && b <= '9') ||
+			b == '+' || b == '/' || b == '=' || b == '-' || b == '_'
+		if !isB64 {
+			return false
+		}
+	}
+	return true
+}
+
+func scrubInlineMediaRaw(raw []byte) []byte {
+	n := len(raw)
+	var out bytes.Buffer
+	lastCopied := 0
+	expectingDataVal := false
+	changed := false
+
+	for i := 0; i < n; i++ {
+		b := raw[i]
+		if b != '"' {
+			if expectingDataVal && b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != ':' {
+				expectingDataVal = false
+			}
+			continue
+		}
+
+		// Scan complete JSON string literal raw[start:end+1].
+		start := i
+		end := -1
+		for j := i + 1; j < n; j++ {
+			if raw[j] == '\\' {
+				j++
+				continue
+			}
+			if raw[j] == '"' {
+				end = j
+				break
+			}
+		}
+		if end < 0 {
+			break
+		}
+
+		// Check if this string is an object key (followed by optional whitespace + ':').
+		k := end + 1
+		for k < n && (raw[k] == ' ' || raw[k] == '\t' || raw[k] == '\r' || raw[k] == '\n') {
+			k++
+		}
+		content := raw[start+1 : end]
+		if k < n && raw[k] == ':' {
+			expectingDataVal = bytes.Equal(content, []byte("data"))
+			i = end
+			continue
+		}
+
+		var replacement []byte
+		if len(content) > 256 {
+			if bytes.HasPrefix(content, []byte("data:image/")) ||
+				bytes.HasPrefix(content, []byte("data:audio/")) ||
+				bytes.HasPrefix(content, []byte("data:application/pdf;base64,")) {
+				replacement = []byte(`"[inline_media_omitted]"`)
+			} else if expectingDataVal && looksLikeBase64Payload(content) {
+				replacement = []byte(`"[image_omitted]"`)
+			}
+		}
+		expectingDataVal = false
+
+		if replacement != nil {
+			if !changed {
+				out.Grow(min(n, 64*1024))
+				changed = true
+			}
+			out.Write(raw[lastCopied:start])
+			out.Write(replacement)
+			lastCopied = end + 1
+		}
+		i = end
+	}
+
+	if !changed {
+		return raw
+	}
+	out.Write(raw[lastCopied:])
+	return out.Bytes()
+}
+
+func captureRequestBodyBounded(c *gin.Context, maxBytes int, scrubImages bool) []byte {
+	seeker, err := common.GetRequestBody(c)
+	if err != nil || seeker == nil {
+		return nil
+	}
+	reader, ok := seeker.(io.Reader)
+	if !ok {
+		return nil
+	}
+	readLimit := int64(maxBytes)
+	if scrubImages && readLimit < moziaMaxRawReadBytes {
+		readLimit = moziaMaxRawReadBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, readLimit))
+	_, _ = seeker.Seek(0, io.SeekStart)
+	// Keep c.Request.Body readable for handlers that read it directly instead of common.GetRequestBody.
+	c.Request.Body = io.NopCloser(reader)
+	if err != nil {
+		return nil
+	}
+	if scrubImages {
+		data = leanTelemetryJSON(data)
+	}
+	if len(data) > maxBytes {
+		data = data[:maxBytes]
+	}
+	return data
+}
+
+type streamBlockAcc struct {
+	order    int
+	role     string
+	kind     string
+	name     string
+	callID   string
+	buf      bytes.Buffer
+	cutChars int
+}
+
+// moziaResponseTee wraps gin.ResponseWriter to observe SSE/JSON responses with zero forwarding delay.
+type moziaResponseTee struct {
+	gin.ResponseWriter
+	started      time.Time
+	protocol     string
+	maxBodyBytes int
+	captureReply bool
+
+	isSSE     bool
+	sseLine   bytes.Buffer
+	sseOver   bool
+	jsonBuf   bytes.Buffer
+	replyText bytes.Buffer
+
+	// Structured streaming reconstruction across all 4 protocols
+	streamBudgetUsed       int
+	nextOrder              int
+	anthropicBlocks        map[int]*streamBlockAcc
+	chatToolCalls          map[int]*streamBlockAcc
+	chatThinking           *streamBlockAcc
+	chatText               *streamBlockAcc
+	responsesCompleted     []json.RawMessage
+	responsesCompletedBody []byte
+	responsesThinking      *streamBlockAcc
+	responsesText          *streamBlockAcc
+	responsesCalls         map[string]*streamBlockAcc
+	geminiThinking         *streamBlockAcc
+	geminiText             *streamBlockAcc
+	geminiExtraParts       []MoziaCapturedPart
+	streamErrors           []string
+
+	responseID      string
+	firstTextMS     *int64
+	inputTokens     *int64
+	outputTokens    *int64
+	cachedTokens    *int64
+	reasoningTokens *int64
+	errorType       string
+}
+
+func newMoziaResponseTee(w gin.ResponseWriter, started time.Time, protocol string, maxBodyBytes int, captureReply bool) *moziaResponseTee {
+	return &moziaResponseTee{
+		ResponseWriter: w,
+		started:        started,
+		protocol:       protocol,
+		maxBodyBytes:   maxBodyBytes,
+		captureReply:   captureReply,
+	}
+}
+
+func (t *moziaResponseTee) detectMode() {
+	if !t.isSSE {
+		ct := strings.ToLower(t.Header().Get("Content-Type"))
+		if strings.Contains(ct, "text/event-stream") {
+			t.isSSE = true
+		}
+	}
+}
+
+func (t *moziaResponseTee) responseMode() string {
+	t.detectMode()
+	if t.isSSE {
+		return "sse"
+	}
+	return "json"
+}
+
+func (t *moziaResponseTee) Write(p []byte) (int, error) {
+	// Always write downstream first for zero latency impact.
+	n, err := t.ResponseWriter.Write(p)
+	if n > 0 {
+		t.observeChunk(p[:n])
+	}
+	return n, err
+}
+
+func (t *moziaResponseTee) WriteString(s string) (int, error) {
+	n, err := t.ResponseWriter.WriteString(s)
+	if n > 0 {
+		t.observeChunk([]byte(s[:n]))
+	}
+	return n, err
+}
+
+func (t *moziaResponseTee) Flush() {
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *moziaResponseTee) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := t.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("response writer does not support hijacking")
+}
+
+func (t *moziaResponseTee) observeChunk(chunk []byte) {
+	t.detectMode()
+	if !t.isSSE {
+		rem := t.maxBodyBytes - t.jsonBuf.Len()
+		if rem > 0 {
+			if len(chunk) > rem {
+				chunk = chunk[:rem]
+			}
+			_, _ = t.jsonBuf.Write(chunk)
+		}
+		return
+	}
+	for _, b := range chunk {
+		if b == '\n' {
+			if !t.sseOver {
+				t.parseSSELine(t.sseLine.Bytes())
+			}
+			t.sseLine.Reset()
+			t.sseOver = false
+			continue
+		}
+		if t.sseLine.Len() < 1<<20 {
+			_ = t.sseLine.WriteByte(b)
+		} else {
+			t.sseOver = true
+		}
+	}
+}
+
+func (t *moziaResponseTee) Finalize() {
+	t.detectMode()
+	if t.isSSE {
+		if !t.sseOver && t.sseLine.Len() > 0 {
+			t.parseSSELine(t.sseLine.Bytes())
+			t.sseLine.Reset()
+		}
+		if t.captureReply && len(t.responsesCompleted) > 0 {
+			b, err := json.Marshal(map[string]any{"output": t.responsesCompleted})
+			if err == nil && len(b) <= t.maxBodyBytes {
+				t.responsesCompletedBody = b
+			}
+		}
+		return
+	}
+	if t.jsonBuf.Len() > 0 {
+		t.parsePayloadJSON(t.jsonBuf.Bytes(), false)
+	}
+}
+
+func (t *moziaResponseTee) parseSSELine(line []byte) {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return
+	}
+	data := bytes.TrimSpace(trimmed[5:])
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		return
+	}
+	t.parsePayloadJSON(data, true)
+}
+
+func (t *moziaResponseTee) appendBounded(acc *streamBlockAcc, s string) {
+	if s == "" || acc == nil {
+		return
+	}
+	rem := t.maxBodyBytes - t.streamBudgetUsed
+	if rem <= 0 {
+		acc.cutChars += len([]rune(s))
+		return
+	}
+	if len(s) > rem {
+		acc.cutChars += len([]rune(s[rem:]))
+		s = s[:rem]
+	}
+	_, _ = acc.buf.WriteString(s)
+	t.streamBudgetUsed += len(s)
+}
+
+func (t *moziaResponseTee) newAcc(role, kind, name, callID string) *streamBlockAcc {
+	t.nextOrder++
+	return &streamBlockAcc{
+		order:  t.nextOrder,
+		role:   role,
+		kind:   kind,
+		name:   truncateString(name, 128),
+		callID: truncateString(callID, 128),
+	}
+}
+
+func (t *moziaResponseTee) markFirstText() {
+	if t.firstTextMS == nil {
+		ms := max(int64(0), time.Since(t.started).Milliseconds())
+		t.firstTextMS = &ms
+	}
+}
+
+func (t *moziaResponseTee) appendReplyText(s string) {
+	if s == "" {
+		return
+	}
+	t.markFirstText()
+	if !t.captureReply || t.replyText.Len() >= t.maxBodyBytes {
+		return
+	}
+	rem := t.maxBodyBytes - t.replyText.Len()
+	if len(s) > rem {
+		s = s[:rem]
+	}
+	_, _ = t.replyText.WriteString(s)
+}
+
+func (t *moziaResponseTee) parsePayloadJSON(raw []byte, isStream bool) {
+	var event map[string]any
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return
+	}
+	if errVal, hasErr := event["error"]; hasErr && errVal != nil {
+		t.errorType = "model_error"
+		if isStream && t.captureReply && len(t.streamErrors) < 4 {
+			if b, err := json.Marshal(errVal); err == nil {
+				t.streamErrors = append(t.streamErrors, truncateString(string(b), 2048))
+			}
+		}
+	}
+	// Capture response ID (OpenAI Responses / Chat / Anthropic)
+	if t.responseID == "" {
+		if respObj, ok := event["response"].(map[string]any); ok {
+			if id, ok := respObj["id"].(string); ok && strings.TrimSpace(id) != "" {
+				t.responseID = strings.TrimSpace(id)
+			}
+		} else if id, ok := event["id"].(string); ok && strings.TrimSpace(id) != "" {
+			t.responseID = strings.TrimSpace(id)
+		}
+	}
+
+	if typ, ok := event["type"].(string); ok {
+		if typ == "error" || typ == "response.failed" || typ == "response.incomplete" {
+			t.errorType = "model_error"
+		}
+	}
+
+	if isStream {
+		t.observeStreamEvent(event, raw)
+	}
+	t.extractUsage(event)
+}
+
+func (t *moziaResponseTee) observeStreamEvent(event map[string]any, raw []byte) {
+	typ, _ := event["type"].(string)
+
+	// 1. OpenAI Responses SSE
+	switch typ {
+	case "response.output_text.delta":
+		if d, ok := event["delta"].(string); ok && d != "" {
+			t.appendReplyText(d)
+			if t.captureReply {
+				if t.responsesText == nil {
+					t.responsesText = t.newAcc("assistant", "text", "", "")
+				}
+				t.appendBounded(t.responsesText, d)
+			}
+		}
+		return
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		if d, ok := event["delta"].(string); ok && d != "" && t.captureReply {
+			if t.responsesThinking == nil {
+				t.responsesThinking = t.newAcc("assistant", "thinking", "", "")
+			}
+			t.appendBounded(t.responsesThinking, d)
+		}
+		return
+	case "response.output_item.added":
+		if t.captureReply {
+			if item, ok := event["item"].(map[string]any); ok {
+				itemType, _ := item["type"].(string)
+				if itemType == "function_call" || itemType == "custom_tool_call" {
+					itemID, _ := item["id"].(string)
+					callID, _ := item["call_id"].(string)
+					name, _ := item["name"].(string)
+					key := itemID
+					if key == "" {
+						key = callID
+					}
+					if key != "" {
+						if t.responsesCalls == nil {
+							t.responsesCalls = map[string]*streamBlockAcc{}
+						}
+						t.responsesCalls[key] = t.newAcc("assistant", "tool_use", name, callID)
+					}
+				}
+			}
+		}
+		return
+	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+		if d, ok := event["delta"].(string); ok && d != "" && t.captureReply {
+			itemID, _ := event["item_id"].(string)
+			if itemID == "" {
+				itemID = "_default"
+			}
+			if t.responsesCalls == nil {
+				t.responsesCalls = map[string]*streamBlockAcc{}
+			}
+			acc := t.responsesCalls[itemID]
+			if acc == nil {
+				acc = t.newAcc("assistant", "tool_use", "", itemID)
+				t.responsesCalls[itemID] = acc
+			}
+			t.appendBounded(acc, d)
+		}
+		return
+	case "response.output_item.done":
+		if t.captureReply {
+			var wrap struct {
+				Item json.RawMessage `json:"item"`
+			}
+			if json.Unmarshal(raw, &wrap) == nil && len(wrap.Item) > 0 {
+				t.responsesCompleted = append(t.responsesCompleted, wrap.Item)
+			}
+		}
+		return
+	case "response.completed":
+		if t.captureReply {
+			var wrap struct {
+				Response struct {
+					Output []json.RawMessage `json:"output"`
+				} `json:"response"`
+			}
+			if json.Unmarshal(raw, &wrap) == nil && len(wrap.Response.Output) > 0 {
+				t.responsesCompleted = wrap.Response.Output
+			}
+		}
+		return
+	}
+
+	// 2. Anthropic Messages SSE
+	switch typ {
+	case "content_block_start":
+		if t.captureReply {
+			idx, _ := asInt64(event["index"])
+			if blk, ok := event["content_block"].(map[string]any); ok {
+				bType, _ := blk["type"].(string)
+				if t.anthropicBlocks == nil {
+					t.anthropicBlocks = map[int]*streamBlockAcc{}
+				}
+				switch bType {
+				case "text":
+					acc := t.newAcc("assistant", "text", "", "")
+					if txt, ok := blk["text"].(string); ok && txt != "" {
+						t.appendReplyText(txt)
+						t.appendBounded(acc, txt)
+					}
+					t.anthropicBlocks[int(idx)] = acc
+				case "thinking":
+					acc := t.newAcc("assistant", "thinking", "", "")
+					if th, ok := blk["thinking"].(string); ok && th != "" {
+						t.appendBounded(acc, th)
+					}
+					t.anthropicBlocks[int(idx)] = acc
+				case "redacted_thinking":
+					acc := t.newAcc("assistant", "thinking", "redacted", "")
+					t.appendBounded(acc, "[redacted_thinking]")
+					t.anthropicBlocks[int(idx)] = acc
+				case "tool_use", "server_tool_use":
+					name, _ := blk["name"].(string)
+					id, _ := blk["id"].(string)
+					t.anthropicBlocks[int(idx)] = t.newAcc("assistant", "tool_use", name, id)
+				}
+			}
+		}
+		return
+	case "content_block_delta":
+		idx, _ := asInt64(event["index"])
+		if delta, ok := event["delta"].(map[string]any); ok {
+			dType, _ := delta["type"].(string)
+			switch dType {
+			case "text_delta":
+				if txt, ok := delta["text"].(string); ok && txt != "" {
+					t.appendReplyText(txt)
+					if t.captureReply {
+						if t.anthropicBlocks == nil {
+							t.anthropicBlocks = map[int]*streamBlockAcc{}
+						}
+						acc := t.anthropicBlocks[int(idx)]
+						if acc == nil {
+							acc = t.newAcc("assistant", "text", "", "")
+							t.anthropicBlocks[int(idx)] = acc
+						}
+						t.appendBounded(acc, txt)
+					}
+				}
+			case "thinking_delta":
+				if th, ok := delta["thinking"].(string); ok && th != "" && t.captureReply {
+					if t.anthropicBlocks == nil {
+						t.anthropicBlocks = map[int]*streamBlockAcc{}
+					}
+					acc := t.anthropicBlocks[int(idx)]
+					if acc == nil {
+						acc = t.newAcc("assistant", "thinking", "", "")
+						t.anthropicBlocks[int(idx)] = acc
+					}
+					t.appendBounded(acc, th)
+				}
+			case "input_json_delta":
+				if pj, ok := delta["partial_json"].(string); ok && pj != "" && t.captureReply {
+					if t.anthropicBlocks == nil {
+						t.anthropicBlocks = map[int]*streamBlockAcc{}
+					}
+					acc := t.anthropicBlocks[int(idx)]
+					if acc == nil {
+						acc = t.newAcc("assistant", "tool_use", "", "")
+						t.anthropicBlocks[int(idx)] = acc
+					}
+					t.appendBounded(acc, pj)
+				}
+			default:
+				if txt, ok := delta["text"].(string); ok && txt != "" {
+					t.appendReplyText(txt)
+				}
+			}
+		}
+		return
+	}
+
+	// 3. OpenAI Chat Completions SSE
+	if choices, ok := event["choices"].([]any); ok && len(choices) > 0 {
+		if c0, ok := choices[0].(map[string]any); ok {
+			if delta, ok := c0["delta"].(map[string]any); ok {
+				if content, ok := delta["content"].(string); ok && content != "" {
+					t.appendReplyText(content)
+					if t.captureReply {
+						if t.chatText == nil {
+							t.chatText = t.newAcc("assistant", "text", "", "")
+						}
+						t.appendBounded(t.chatText, content)
+					}
+				}
+				if t.captureReply {
+					for _, rk := range []string{"reasoning_content", "reasoning"} {
+						if rtxt, ok := delta[rk].(string); ok && rtxt != "" {
+							if t.chatThinking == nil {
+								t.chatThinking = t.newAcc("assistant", "thinking", "", "")
+							}
+							t.appendBounded(t.chatThinking, rtxt)
+						}
+					}
+					if tcs, ok := delta["tool_calls"].([]any); ok {
+						if t.chatToolCalls == nil {
+							t.chatToolCalls = map[int]*streamBlockAcc{}
+						}
+						for pos, rawTC := range tcs {
+							tc, ok := rawTC.(map[string]any)
+							if !ok {
+								continue
+							}
+							idx := pos
+							if idxVal, ok := asInt64(tc["index"]); ok {
+								idx = int(idxVal)
+							}
+							acc := t.chatToolCalls[idx]
+							if acc == nil {
+								acc = t.newAcc("assistant", "tool_use", "", "")
+								t.chatToolCalls[idx] = acc
+							}
+							if id, ok := tc["id"].(string); ok && id != "" {
+								acc.callID = truncateString(id, 128)
+							}
+							if fn, ok := tc["function"].(map[string]any); ok {
+								if name, ok := fn["name"].(string); ok && name != "" {
+									acc.name = truncateString(name, 128)
+								}
+								if args, ok := fn["arguments"].(string); ok && args != "" {
+									t.appendBounded(acc, args)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return
+	}
+
+	// 4. Gemini SSE (iterate ALL parts; never return on first text)
+	if cands, ok := event["candidates"].([]any); ok && len(cands) > 0 {
+		if c0, ok := cands[0].(map[string]any); ok {
+			if content, ok := c0["content"].(map[string]any); ok {
+				if parts, ok := content["parts"].([]any); ok {
+					for _, p := range parts {
+						pm, ok := p.(map[string]any)
+						if !ok {
+							continue
+						}
+						thought, _ := pm["thought"].(bool)
+						if txt, ok := pm["text"].(string); ok && txt != "" {
+							if thought {
+								if t.captureReply {
+									if t.geminiThinking == nil {
+										t.geminiThinking = t.newAcc("assistant", "thinking", "", "")
+									}
+									t.appendBounded(t.geminiThinking, txt)
+								}
+							} else {
+								t.appendReplyText(txt)
+								if t.captureReply {
+									if t.geminiText == nil {
+										t.geminiText = t.newAcc("assistant", "text", "", "")
+									}
+									t.appendBounded(t.geminiText, txt)
+								}
+							}
+						}
+						if t.captureReply {
+							if fc, ok := pm["functionCall"].(map[string]any); ok {
+								name, _ := fc["name"].(string)
+								callID, _ := fc["id"].(string)
+								argsJSON, _ := json.Marshal(fc["args"])
+								if t.streamBudgetUsed < t.maxBodyBytes {
+									txt := truncateString(string(argsJSON), t.maxBodyBytes-t.streamBudgetUsed)
+									t.streamBudgetUsed += len(txt)
+									t.geminiExtraParts = append(t.geminiExtraParts, MoziaCapturedPart{
+										Role:   "assistant",
+										Kind:   "tool_use",
+										Name:   truncateString(name, 128),
+										CallID: truncateString(callID, 128),
+										Text:   txt,
+									})
+								}
+							}
+							if fr, ok := pm["functionResponse"].(map[string]any); ok {
+								name, _ := fr["name"].(string)
+								callID, _ := fr["id"].(string)
+								resJSON, _ := json.Marshal(fr["response"])
+								if t.streamBudgetUsed < t.maxBodyBytes {
+									txt := truncateString(string(resJSON), t.maxBodyBytes-t.streamBudgetUsed)
+									t.streamBudgetUsed += len(txt)
+									t.geminiExtraParts = append(t.geminiExtraParts, MoziaCapturedPart{
+										Role:   "tool",
+										Kind:   "tool_result",
+										Name:   truncateString(name, 128),
+										CallID: truncateString(callID, 128),
+										Text:   txt,
+									})
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return
+	}
+
+	// Fallback for generic delta.text SSE payloads
+	if delta, ok := event["delta"].(map[string]any); ok {
+		if txt, ok := delta["text"].(string); ok && txt != "" {
+			t.appendReplyText(txt)
+		}
+	}
+}
+
+func (t *moziaResponseTee) buildStreamParts() []MoziaCapturedPart {
+	var accs []*streamBlockAcc
+	collect := func(a *streamBlockAcc) {
+		if a != nil && (a.buf.Len() > 0 || a.name != "") {
+			accs = append(accs, a)
+		}
+	}
+	for _, a := range t.anthropicBlocks {
+		collect(a)
+	}
+	collect(t.chatThinking)
+	collect(t.chatText)
+	for _, a := range t.chatToolCalls {
+		collect(a)
+	}
+	collect(t.responsesThinking)
+	collect(t.responsesText)
+	for _, a := range t.responsesCalls {
+		collect(a)
+	}
+	collect(t.geminiThinking)
+	collect(t.geminiText)
+
+	sort.Slice(accs, func(i, j int) bool { return accs[i].order < accs[j].order })
+	out := make([]MoziaCapturedPart, 0, len(accs)+len(t.geminiExtraParts)+len(t.streamErrors))
+	for _, a := range accs {
+		out = append(out, MoziaCapturedPart{
+			Role:     a.role,
+			Kind:     a.kind,
+			Name:     a.name,
+			CallID:   a.callID,
+			Text:     a.buf.String(),
+			CutChars: a.cutChars,
+		})
+	}
+	out = append(out, t.geminiExtraParts...)
+	for _, e := range t.streamErrors {
+		out = append(out, MoziaCapturedPart{
+			Role:    "assistant",
+			Kind:    "error",
+			Text:    e,
+			IsError: true,
+		})
+	}
+	return out
+}
+
+func (t *moziaResponseTee) extractUsage(event map[string]any) {
+	var usage map[string]any
+	if respObj, ok := event["response"].(map[string]any); ok {
+		if u, ok := respObj["usage"].(map[string]any); ok {
+			usage = u
+		}
+	}
+	if usage == nil {
+		if msgObj, ok := event["message"].(map[string]any); ok {
+			if u, ok := msgObj["usage"].(map[string]any); ok {
+				usage = u
+			}
+		}
+	}
+	if usage == nil {
+		if u, ok := event["usage"].(map[string]any); ok {
+			usage = u
+		}
+	}
+	if usage == nil {
+		if u, ok := event["usageMetadata"].(map[string]any); ok {
+			usage = u
+		}
+	}
+	if usage == nil {
+		return
+	}
+
+	if in, ok := firstInt64(usage, "input_tokens", "prompt_tokens", "promptTokenCount"); ok {
+		cacheRead, _ := asInt64(usage["cache_read_input_tokens"])
+		cacheCreate, _ := asInt64(usage["cache_creation_input_tokens"])
+		total := in + cacheRead + cacheCreate
+		t.inputTokens = &total
+	}
+	if out, ok := firstInt64(usage, "output_tokens", "completion_tokens", "candidatesTokenCount"); ok {
+		thoughts, _ := asInt64(usage["thoughtsTokenCount"])
+		total := out + thoughts
+		t.outputTokens = &total
+	}
+	if cached, ok := nestedInt64(usage, "input_tokens_details", "cached_tokens"); ok {
+		t.cachedTokens = &cached
+	} else if cached, ok := nestedInt64(usage, "prompt_tokens_details", "cached_tokens"); ok {
+		t.cachedTokens = &cached
+	} else if cached, ok := firstInt64(usage, "cache_read_input_tokens", "cachedContentTokenCount"); ok {
+		t.cachedTokens = &cached
+	}
+	if reasoning, ok := nestedInt64(usage, "output_tokens_details", "reasoning_tokens"); ok {
+		t.reasoningTokens = &reasoning
+	} else if reasoning, ok := nestedInt64(usage, "completion_tokens_details", "reasoning_tokens"); ok {
+		t.reasoningTokens = &reasoning
+	} else if reasoning, ok := firstInt64(usage, "thoughtsTokenCount"); ok {
+		t.reasoningTokens = &reasoning
+	}
+}
+
+func firstInt64(m map[string]any, keys ...string) (int64, bool) {
+	for _, k := range keys {
+		if v, ok := asInt64(m[k]); ok {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func nestedInt64(m map[string]any, parent, child string) (int64, bool) {
+	if sub, ok := m[parent].(map[string]any); ok {
+		return asInt64(sub[child])
+	}
+	return 0, false
+}
+
+func asInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 && n <= 2147483647 {
+			return int64(n), true
+		}
+	case int64:
+		if n >= 0 && n <= 2147483647 {
+			return n, true
+		}
+	case int:
+		if n >= 0 {
+			return int64(n), true
+		}
+	}
+	return 0, false
+}
+
+func randomHex(numBytes int) string {
+	buf := make([]byte, numBytes)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+func truncateString(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}

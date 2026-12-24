@@ -63,6 +63,23 @@ const defaultOperationsSettings: OperationsSettings = {
   'perf_metrics_setting.flush_interval': 5,
   'perf_metrics_setting.bucket_time': 'hour',
   'perf_metrics_setting.retention_days': 0,
+  'mozia_telemetry.enabled': false,
+  'mozia_telemetry.ingest_url': '',
+  'mozia_telemetry.policy_url': '',
+  'mozia_telemetry.telemetry_secret': '',
+  MoziaTelemetrySecretConfigured: false,
+  'mozia_telemetry.policy_refresh_seconds': 60,
+  'mozia_telemetry.http_timeout_ms': 8000,
+  'mozia_telemetry.queue_size': 256,
+  'mozia_telemetry.max_queue_bytes': 33554432,
+  'mozia_telemetry.max_body_bytes': 196608,
+  'mozia_telemetry.batch_size': 20,
+  'mozia_telemetry.max_batch_bytes': 4194304,
+  'mozia_telemetry.flush_interval_ms': 2000,
+  'mozia_telemetry.spool_enabled': true,
+  'mozia_telemetry.spool_dir': 'telemetry_spool',
+  'mozia_telemetry.spool_max_bytes': 83886080,
+  'mozia_telemetry.alert_webhook_url': '',
 }
 
 export function OperationsSettings() {

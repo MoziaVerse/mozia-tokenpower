@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { SystemBehaviorSection } from '../general/system-behavior-section'
 import { EmailSettingsSection } from '../integrations/email-settings-section'
 import { MonitoringSettingsSection } from '../integrations/monitoring-settings-section'
+import { MoziaTelemetrySection } from '../integrations/mozia-telemetry-section'
 import { WorkerSettingsSection } from '../integrations/worker-settings-section'
 import { LogSettingsSection } from '../maintenance/log-settings-section'
 import { PerformanceSection } from '../maintenance/performance-section'
@@ -54,6 +55,51 @@ const OPERATIONS_SECTIONS = [
             settings['perf_metrics_setting.bucket_time'] ?? 'hour',
           'perf_metrics_setting.retention_days':
             settings['perf_metrics_setting.retention_days'] ?? 0,
+        }}
+      />
+    ),
+  },
+  {
+    id: 'mozia-telemetry',
+    titleKey: 'Mozia Telemetry',
+    build: (settings: OperationsSettings) => (
+      <MoziaTelemetrySection
+        defaultValues={{
+          'mozia_telemetry.enabled':
+            settings['mozia_telemetry.enabled'] ?? false,
+          'mozia_telemetry.ingest_url':
+            settings['mozia_telemetry.ingest_url'] ?? '',
+          'mozia_telemetry.policy_url':
+            settings['mozia_telemetry.policy_url'] ?? '',
+          'mozia_telemetry.telemetry_secret':
+            settings['mozia_telemetry.telemetry_secret'] ?? '',
+          MoziaTelemetrySecretConfigured: Boolean(
+            settings.MoziaTelemetrySecretConfigured
+          ),
+          'mozia_telemetry.policy_refresh_seconds':
+            settings['mozia_telemetry.policy_refresh_seconds'] ?? 60,
+          'mozia_telemetry.http_timeout_ms':
+            settings['mozia_telemetry.http_timeout_ms'] ?? 8000,
+          'mozia_telemetry.queue_size':
+            settings['mozia_telemetry.queue_size'] ?? 256,
+          'mozia_telemetry.max_queue_bytes':
+            settings['mozia_telemetry.max_queue_bytes'] ?? 33554432,
+          'mozia_telemetry.max_body_bytes':
+            settings['mozia_telemetry.max_body_bytes'] ?? 196608,
+          'mozia_telemetry.batch_size':
+            settings['mozia_telemetry.batch_size'] ?? 20,
+          'mozia_telemetry.max_batch_bytes':
+            settings['mozia_telemetry.max_batch_bytes'] ?? 4194304,
+          'mozia_telemetry.flush_interval_ms':
+            settings['mozia_telemetry.flush_interval_ms'] ?? 2000,
+          'mozia_telemetry.spool_enabled':
+            settings['mozia_telemetry.spool_enabled'] ?? true,
+          'mozia_telemetry.spool_dir':
+            settings['mozia_telemetry.spool_dir'] ?? 'telemetry_spool',
+          'mozia_telemetry.spool_max_bytes':
+            settings['mozia_telemetry.spool_max_bytes'] ?? 83886080,
+          'mozia_telemetry.alert_webhook_url':
+            settings['mozia_telemetry.alert_webhook_url'] ?? '',
         }}
       />
     ),

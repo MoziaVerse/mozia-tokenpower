@@ -357,6 +357,38 @@ export type BillingSettings = {
   'checkin_setting.max_quota': number
 }
 
+export type MoziaTelemetryStatus = {
+  enabled: boolean
+  ingest_url_configured: boolean
+  policy_url_configured: boolean
+  secret_configured: boolean
+  queue_depth: number
+  queue_capacity: number
+  queue_bytes: number
+  max_queue_bytes: number
+  whitelist_count: number
+  enqueued_total: number
+  sent_total: number
+  dropped_total: number
+  degraded_total: number
+  failed_total: number
+  bypassed_total: number
+  replayed_total: number
+  spool_files: number
+  spool_bytes: number
+  spool_dropped_total: number
+  last_policy_sync_at: number
+  last_policy_error: string
+  last_send_at: number
+  last_send_error: string
+}
+
+export type MoziaTelemetryStatusResponse = {
+  success: boolean
+  message: string
+  data?: MoziaTelemetryStatus
+}
+
 export type OperationsSettings = {
   DefaultCollapseSidebar: boolean
   DemoSiteEnabled: boolean
@@ -394,6 +426,23 @@ export type OperationsSettings = {
   'perf_metrics_setting.flush_interval': number
   'perf_metrics_setting.bucket_time': 'hour' | 'minute' | '5min'
   'perf_metrics_setting.retention_days': number
+  'mozia_telemetry.enabled': boolean
+  'mozia_telemetry.ingest_url': string
+  'mozia_telemetry.policy_url': string
+  'mozia_telemetry.telemetry_secret': string
+  MoziaTelemetrySecretConfigured: boolean
+  'mozia_telemetry.policy_refresh_seconds': number
+  'mozia_telemetry.http_timeout_ms': number
+  'mozia_telemetry.queue_size': number
+  'mozia_telemetry.max_queue_bytes': number
+  'mozia_telemetry.max_body_bytes': number
+  'mozia_telemetry.batch_size': number
+  'mozia_telemetry.max_batch_bytes': number
+  'mozia_telemetry.flush_interval_ms': number
+  'mozia_telemetry.spool_enabled': boolean
+  'mozia_telemetry.spool_dir': string
+  'mozia_telemetry.spool_max_bytes': number
+  'mozia_telemetry.alert_webhook_url': string
 }
 
 export type SecuritySettings = {

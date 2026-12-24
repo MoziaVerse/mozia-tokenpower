@@ -254,6 +254,12 @@ func SetApiRouter(router *gin.Engine) {
 			performanceRoute.GET("/logs", controller.GetLogFiles)
 			performanceRoute.DELETE("/logs", controller.CleanupLogFiles)
 		}
+		moziaTelemetryRoute := apiRouter.Group("/system/mozia-telemetry")
+		moziaTelemetryRoute.Use(middleware.RootAuth())
+		{
+			moziaTelemetryRoute.GET("/status", controller.GetMoziaTelemetryStatus)
+			moziaTelemetryRoute.POST("/sync-policy", controller.SyncMoziaTelemetryPolicy)
+		}
 		ratioSyncRoute := apiRouter.Group("/ratio_sync")
 		ratioSyncRoute.Use(middleware.RootAuth())
 		{

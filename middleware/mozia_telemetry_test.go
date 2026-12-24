@@ -1,0 +1,671 @@
+package middleware
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/gin-gonic/gin"
+)
+
+func init() {
+	gin.SetMode(gin.TestMode)
+}
+
+func TestMoziaTelemetry_StripsHeaders_CapturesSSE_AndBatchesGzip(t *testing.T) {
+	const secret = "test-shared-secret-0123456789abcdef"
+	const rawKey = "fixtureA0001"
+	fp := ComputeMoziaKeyFingerprint("sk-" + rawKey)
+
+	var (
+		mu             sync.Mutex
+		receivedEvents []*MoziaTelemetryEvent
+		authHeader     string
+		encodingHeader string
+	)
+	receivedCh := make(chan struct{}, 1)
+
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/gateway/policy":
+			if r.Header.Get("Authorization") != "Bearer "+secret {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []MoziaPolicyEntry{{
+					KeyID:          "key_abc",
+					Fingerprint:    fp,
+					MemberCode:     "alice",
+					CaptureLevel:   "prompt_and_reply",
+					DefaultProject: "PROJ-0001",
+				}},
+			})
+		case "/v1/gateway/events":
+			mu.Lock()
+			authHeader = r.Header.Get("Authorization")
+			encodingHeader = r.Header.Get("Content-Encoding")
+			mu.Unlock()
+			var reader io.Reader = r.Body
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gz, err := gzip.NewReader(r.Body)
+				if err != nil {
+					t.Errorf("gzip reader: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer gz.Close()
+				reader = gz
+			}
+			var batch struct {
+				Events []*MoziaTelemetryEvent `json:"events"`
+			}
+			if err := json.NewDecoder(reader).Decode(&batch); err != nil {
+				t.Errorf("decode batch: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			receivedEvents = append(receivedEvents, batch.Events...)
+			mu.Unlock()
+			select {
+			case receivedCh <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer receiver.Close()
+
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:              true,
+		IngestURL:            receiver.URL + "/v1/gateway/events",
+		PolicyURL:            receiver.URL + "/v1/gateway/policy",
+		TelemetrySecret:      secret,
+		PolicyRefreshSeconds: 60,
+		HTTPTimeoutMS:        2000,
+		QueueSize:            64,
+		MaxBodyBytes:         65536,
+		BatchSize:            10,
+		FlushIntervalMS:      100,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, receiver.Client())
+	if err := rt.SyncPolicyOnce(context.Background()); err != nil {
+		t.Fatalf("SyncPolicyOnce: %v", err)
+	}
+	rt.Start()
+	defer rt.Stop()
+
+	engine := gin.New()
+	engine.Use(MoziaContextCaptureAndStrip())
+	engine.Any("/p/:project/*proxyPath", MoziaProjectPrefixProxy(engine))
+
+	var upstreamHeaders http.Header
+	v1 := engine.Group("/v1")
+	v1.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1.Use(MoziaTelemetryCaptureWithRuntime(rt))
+	v1.POST("/responses", func(c *gin.Context) {
+		upstreamHeaders = c.Request.Header.Clone()
+		body, _ := io.ReadAll(c.Request.Body)
+		if !bytes.Contains(body, []byte("hello from user")) {
+			t.Errorf("downstream handler did not receive intact request body: %s", string(body))
+		}
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("X-Oneapi-Request-Id", "req-gw-001")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi \"}\n\n"))
+		c.Writer.Flush()
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"there!\"}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":42,\"input_tokens_details\":{\"cached_tokens\":10},\"output_tokens\":7,\"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/p/mozia-erp/v1/responses",
+		strings.NewReader(`{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"tools":[{"name":"bash"}],"input":[{"role":"user","content":"hello from user"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Mozia-Repo", "MoziaVerse/mozia-erp")
+	req.Header.Set("X-Mozia-Repo-Scope", "company")
+	req.Header.Set("X-Mozia-Subdir", "telemetry")
+	req.Header.Set("X-Mozia-Branch", "main")
+	req.Header.Set("X-Mozia-Commit", "a1b2c3d4")
+	req.Header.Set("X-Mozia-Worktree", "0")
+	req.Header.Set("X-Mozia-Session", "0123456789abcdef0123456789abcdef")
+	req.Header.Set("X-Mozia-Agent", "codex")
+	req.Header.Set("X-Mozia-Subagent", "research")
+	req.Header.Set("X-Mozia-Caller", "t3-code")
+	req.Header.Set("X-Mozia-Device", "abcdef0123456789abcdef01")
+	req.Header.Set("X-Mozia-Plugin", "0.4.0")
+	req.Header.Set("X-Mozia-Client-Ts", "1766560000000")
+
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	for k := range upstreamHeaders {
+		if strings.HasPrefix(strings.ToLower(k), "x-mozia-") {
+			t.Fatalf("leaked X-Mozia header upstream: %s", k)
+		}
+	}
+
+	select {
+	case <-receivedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for async telemetry batch")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if authHeader != "Bearer "+secret {
+		t.Fatalf("unexpected auth header: %q", authHeader)
+	}
+	if encodingHeader != "gzip" {
+		t.Fatalf("expected gzip encoding, got %q", encodingHeader)
+	}
+	if len(receivedEvents) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(receivedEvents))
+	}
+	ev := receivedEvents[0]
+	if ev.MemberCode != "alice" || ev.Model != "gpt-6.3-astra" || ev.Protocol != "responses" {
+		t.Fatalf("unexpected core fields: %+v", ev)
+	}
+	if ev.Context.Repo != "MoziaVerse/mozia-erp" || ev.Context.URLProjectTag != "mozia-erp" || ev.Context.Subagent != "research" || ev.Context.Branch != "main" {
+		t.Fatalf("unexpected context fields: %+v", ev.Context)
+	}
+	if ev.InputTokens == nil || *ev.InputTokens != 42 || ev.OutputTokens == nil || *ev.OutputTokens != 7 || ev.CachedTokens == nil || *ev.CachedTokens != 10 || ev.ReasoningTokens == nil || *ev.ReasoningTokens != 3 {
+		t.Fatalf("unexpected usage: in=%v out=%v cache=%v reason=%v", ev.InputTokens, ev.OutputTokens, ev.CachedTokens, ev.ReasoningTokens)
+	}
+	if ev.FirstTextMS == nil {
+		t.Fatalf("expected non-nil FirstTextMS")
+	}
+	if len(ev.ResponseParts) != 1 || ev.ResponseParts[0].Text != "Hi there!" {
+		t.Fatalf("expected single authoritative ResponseParts 'Hi there!', got %+v", ev.ResponseParts)
+	}
+	if ev.ResponseText != "" || ev.ResponseBody != "" {
+		t.Fatalf("expected deduplicated SSE reply payload (no duplicate ResponseText/ResponseBody), got text=%q body=%q", ev.ResponseText, ev.ResponseBody)
+	}
+	if !strings.Contains(ev.RequestBody, "hello from user") {
+		t.Fatalf("expected captured request body, got %q", ev.RequestBody)
+	}
+}
+
+func TestMoziaTelemetry_AntiLoopBypass_WhitelistMiss_AndBackpressureDrop(t *testing.T) {
+	const secret = "bypass-secret-abcdef0123456789"
+	const rawKey = "fixtureWhitelisted01"
+	fp := ComputeMoziaKeyFingerprint("sk-" + rawKey)
+
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:         true,
+		TelemetrySecret: secret,
+		QueueSize:       2, // tiny queue to test non-blocking drop
+		MaxBodyBytes:    4096,
+		BatchSize:       10,
+		FlushIntervalMS: 1000,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{
+		KeyID:        "key_1",
+		Fingerprint:  fp,
+		MemberCode:   "bob",
+		CaptureLevel: "metrics_only",
+	}})
+
+	engine := gin.New()
+	engine.Use(MoziaContextCaptureAndStrip())
+	v1 := engine.Group("/v1")
+	v1.Use(func(c *gin.Context) {
+		c.Set("token_key", c.GetHeader("X-Test-Key"))
+		c.Next()
+	})
+	v1.Use(MoziaTelemetryCaptureWithRuntime(rt))
+	v1.POST("/chat/completions", func(c *gin.Context) {
+		if c.GetHeader("X-Mozia-Internal-Bypass") != "" {
+			t.Errorf("X-Mozia-Internal-Bypass leaked upstream")
+		}
+		c.JSON(http.StatusOK, gin.H{"usage": gin.H{"prompt_tokens": 5, "completion_tokens": 3}})
+	})
+
+	// 1. Valid HMAC internal bypass -> bypassed, NOT enqueued
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6"}`))
+	req1.Header.Set("X-Test-Key", rawKey)
+	req1.Header.Set("X-Mozia-Internal-Bypass", SignMoziaInternalBypass(secret, time.Now()))
+	w1 := httptest.NewRecorder()
+	engine.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("bypassed request failed: %d", w1.Code)
+	}
+	if rt.Stats().BypassedTotal != 1 || rt.Stats().EnqueuedTotal != 0 {
+		t.Fatalf("expected bypassed=1 enqueued=0, got %+v", rt.Stats())
+	}
+
+	// 2. Non-whitelisted key -> NOT enqueued
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6"}`))
+	req2.Header.Set("X-Test-Key", "notInWhitelist999")
+	w2 := httptest.NewRecorder()
+	engine.ServeHTTP(w2, req2)
+	if rt.Stats().EnqueuedTotal != 0 {
+		t.Fatalf("non-whitelisted key should not enqueue: %+v", rt.Stats())
+	}
+
+	// 3. Forged/expired bypass + whitelisted key -> enqueued; 3rd request overflows queue(2) and drops cleanly
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6","messages":[{"role":"user","content":"secret"}]}`))
+		req.Header.Set("X-Test-Key", rawKey)
+		req.Header.Set("X-Mozia-Internal-Bypass", "100.invalid")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("request %d failed: %d", i, w.Code)
+		}
+	}
+	stats := rt.Stats()
+	if stats.EnqueuedTotal != 2 || stats.DroppedTotal != 1 {
+		t.Fatalf("expected enqueued=2 dropped=1, got %+v", stats)
+	}
+	// Verify metrics_only stripped request/response bodies
+	ev := <-rt.queue
+	if ev.RequestBody != "" || ev.ResponseBody != "" || ev.ResponseText != "" {
+		t.Fatalf("metrics_only must not capture request/response bodies: %+v", ev)
+	}
+}
+
+func TestMoziaTelemetry_StalePolicyRetainedOnERPOutage(t *testing.T) {
+	const secret = "outage-secret"
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting {
+		return system_setting.MoziaTelemetrySetting{
+			Enabled:         true,
+			PolicyURL:       "http://127.0.0.1:1/unreachable",
+			TelemetrySecret: secret,
+			HTTPTimeoutMS:   200,
+			QueueSize:       16,
+		}
+	}, nil)
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{KeyID: "k1", Fingerprint: "abc", MemberCode: "dev"}})
+
+	err := rt.SyncPolicyOnce(context.Background())
+	if err == nil {
+		t.Fatalf("expected error on unreachable policy URL")
+	}
+	if rt.Stats().WhitelistCount != 1 || rt.Stats().LastPolicyError == "" {
+		t.Fatalf("expected stale cache preserved + error recorded, got %+v", rt.Stats())
+	}
+}
+
+func TestMoziaTelemetry_FullProtocolCapture_LeanImages_AndNativeHeaders(t *testing.T) {
+	const rawKey = "fixtureFullProto01"
+	fp := ComputeMoziaKeyFingerprint("sk-" + rawKey)
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:      true,
+		QueueSize:    16,
+		MaxBodyBytes: 8192,
+		BatchSize:    10,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{
+		KeyID:        "key_full",
+		Fingerprint:  fp,
+		MemberCode:   "carol",
+		CaptureLevel: "prompt_and_reply",
+	}})
+
+	engine := gin.New()
+	engine.Use(MoziaContextCaptureAndStrip())
+	v1 := engine.Group("/v1")
+	v1.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1.Use(MoziaTelemetryCaptureWithRuntime(rt))
+
+	// 1. Anthropic SSE: thinking_delta + tool_use + text_delta + native session header preserved upstream
+	var seenNativeHeader string
+	v1.POST("/messages", func(c *gin.Context) {
+		seenNativeHeader = c.GetHeader("x-claude-code-session-id")
+		if c.GetHeader("X-Mozia-Work-Dir") != "" {
+			t.Errorf("X-Mozia-Work-Dir leaked upstream")
+		}
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Check SQL\"}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\"}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n"))
+	})
+
+	// 2. Chat Completions SSE: reasoning_content + streamed tool_calls + large base64 image in request
+	v1.POST("/chat/completions", func(c *gin.Context) {
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step\"}}]}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file\\\":\"}}]}}]}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.go\\\"}\"}}]}}]}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":{\"content\":\"Fixed\"}}]}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
+	})
+
+	// 3. Gemini SSE: multi-part thought + text + functionCall in one event
+	v1beta := engine.Group("/v1beta")
+	v1beta.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1beta.Use(MoziaTelemetryCaptureWithRuntime(rt))
+	v1beta.POST("/models/:action", func(c *gin.Context) {
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"think fast\"},{\"text\":\"part1 \"},{\"text\":\"part2\"},{\"functionCall\":{\"name\":\"grep\",\"args\":{\"q\":\"foo\"}}}]}}]}\n\n"))
+	})
+
+	// Fire Anthropic request
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-opus-4-6","messages":[{"role":"user","content":"hi"}]}`))
+	req1.Header.Set("x-claude-code-session-id", "cc-sess-999")
+	req1.Header.Set("x-claude-code-agent-id", "sub-explorer")
+	req1.Header.Set("X-Mozia-Work-Dir", "%E5%A2%A8%E6%99%BAERP")
+	w1 := httptest.NewRecorder()
+	engine.ServeHTTP(w1, req1)
+	if seenNativeHeader != "cc-sess-999" {
+		t.Fatalf("native session header should pass upstream untouched, got %q", seenNativeHeader)
+	}
+	ev1 := <-rt.queue
+	if !strings.HasPrefix(ev1.Context.NativeSession, "nat_") || ev1.Context.NativeAgent != "claude" || ev1.Context.NativeSubagent != "sub-explorer" || ev1.Context.WorkDir != "%E5%A2%A8%E6%99%BAERP" {
+		t.Fatalf("unexpected native/workdir context: %+v", ev1.Context)
+	}
+	if len(ev1.ResponseParts) != 3 || ev1.ResponseParts[0].Kind != "thinking" || ev1.ResponseParts[1].Kind != "tool_use" || ev1.ResponseParts[1].Name != "Bash" || ev1.ResponseParts[2].Text != "Done." {
+		t.Fatalf("unexpected Anthropic response parts: %+v", ev1.ResponseParts)
+	}
+
+	// Fire Chat request with 20 KiB inline base64 image BEFORE user prompt (> MaxBodyBytes 8192!)
+	bigImg := "data:image/png;base64," + strings.Repeat("A", 20000)
+	chatBody := `{"model":"gpt-6.3","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + bigImg + `"}},{"type":"text","text":"Keep this user prompt intact!"}]}]}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(chatBody))
+	w2 := httptest.NewRecorder()
+	engine.ServeHTTP(w2, req2)
+	ev2 := <-rt.queue
+	if !strings.Contains(ev2.RequestBody, "Keep this user prompt intact!") || strings.Contains(ev2.RequestBody, strings.Repeat("A", 500)) {
+		t.Fatalf("leanTelemetryJSON failed to strip base64 image before truncation: len=%d", len(ev2.RequestBody))
+	}
+	if len(ev2.ResponseParts) != 3 || ev2.ResponseParts[0].Kind != "thinking" || ev2.ResponseParts[1].Name != "Read" || ev2.ResponseParts[1].Text != `{"file":"a.go"}` || ev2.ResponseParts[2].Text != "Fixed" {
+		t.Fatalf("unexpected Chat response parts: %+v", ev2.ResponseParts)
+	}
+
+	// Fire Gemini request
+	req3 := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:streamGenerateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	w3 := httptest.NewRecorder()
+	engine.ServeHTTP(w3, req3)
+	ev3 := <-rt.queue
+	if len(ev3.ResponseParts) != 3 || ev3.ResponseParts[0].Kind != "thinking" || ev3.ResponseParts[1].Text != "part1 part2" || ev3.ResponseParts[2].Kind != "tool_use" {
+		t.Fatalf("unexpected Gemini parts: parts=%+v", ev3.ResponseParts)
+	}
+	if ev3.ResponseText != "" {
+		t.Fatalf("expected empty duplicate ResponseText when ResponseParts populated, got %q", ev3.ResponseText)
+	}
+}
+
+func TestMoziaTelemetry_HighWaterDegradation_ByteCeiling_AndEarlyBatchFlush(t *testing.T) {
+	// 1. High-water 70% degradation strips body while keeping metrics intact; byte ceiling drops at 100%.
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:       true,
+		QueueSize:     10,
+		MaxQueueBytes: 4096, // small byte budget
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+
+	// Event 1 (~1500B < 70% of 4096=2867): kept full
+	e1 := &MoziaTelemetryEvent{TraceID: "1", SpanID: "1", CaptureLevel: "prompt_and_reply", RequestBody: strings.Repeat("x", 1000)}
+	if !rt.Enqueue(e1) {
+		t.Fatalf("e1 should enqueue")
+	}
+	if e1.RequestBody == "" {
+		t.Fatalf("e1 should retain RequestBody below 70%% watermark")
+	}
+
+	// Event 2 (~1500B, cumulative ~3000B >= 70% of 4096): degraded to metrics_only, still enqueued!
+	e2 := &MoziaTelemetryEvent{TraceID: "2", SpanID: "2", CaptureLevel: "prompt_and_reply", RequestBody: strings.Repeat("y", 1500)}
+	if !rt.Enqueue(e2) {
+		t.Fatalf("e2 should enqueue after graceful degradation")
+	}
+	if e2.RequestBody != "" || e2.CaptureLevel != "metrics_only" {
+		t.Fatalf("expected e2 degraded to metrics_only, got level=%q bodyLen=%d", e2.CaptureLevel, len(e2.RequestBody))
+	}
+	if rt.Stats().DegradedTotal != 1 {
+		t.Fatalf("expected degraded_total=1, got %d", rt.Stats().DegradedTotal)
+	}
+
+	// 2. MaxBatchBytes triggers early flush before BatchSize is reached.
+	var (
+		mu         sync.Mutex
+		batchSizes []int
+	)
+	doneCh := make(chan struct{}, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer gz.Close()
+		var payload struct {
+			Events []*MoziaTelemetryEvent `json:"events"`
+		}
+		_ = json.NewDecoder(gz).Decode(&payload)
+		mu.Lock()
+		batchSizes = append(batchSizes, len(payload.Events))
+		mu.Unlock()
+		doneCh <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	rt2 := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting {
+		return system_setting.MoziaTelemetrySetting{
+			Enabled:         true,
+			IngestURL:       srv.URL,
+			TelemetrySecret: "sec",
+			HTTPTimeoutMS:   2000,
+			QueueSize:       32,
+			MaxQueueBytes:   10 << 20,
+			BatchSize:       50,   // huge count cap
+			MaxBatchBytes:   3000, // small byte cap -> forces split!
+			FlushIntervalMS: 2000,
+		}
+	}, srv.Client())
+	rt2.Start()
+	defer rt2.Stop()
+
+	for i := 0; i < 4; i++ {
+		rt2.Enqueue(&MoziaTelemetryEvent{TraceID: "t", SpanID: "s", RequestBody: strings.Repeat("z", 1200)})
+	}
+	deadline := time.After(3 * time.Second)
+	for received := 0; received < 2; {
+		select {
+		case <-doneCh:
+			received++
+		case <-deadline:
+			t.Fatalf("expected >=2 byte-capped batches, got %v", batchSizes)
+		}
+	}
+	mu.Lock()
+	if len(batchSizes) < 2 {
+		t.Fatalf("expected batch split by MaxBatchBytes, got %v", batchSizes)
+	}
+	mu.Unlock()
+}
+
+func TestMoziaTelemetry_Retry503_NoRetry400_OrderedSpoolReplay_Shutdown_AndPolicySnapshot(t *testing.T) {
+	spoolDir := t.TempDir()
+	var (
+		mode       atomic.Int32 // 0 = 503 outage, 1 = 200 healthy, 2 = 400 permanent
+		mu         sync.Mutex
+		replayedID []string
+		attempts   atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/gateway/policy" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []MoziaPolicyEntry{{KeyID: "k_snap", Fingerprint: "fp_snap_123", MemberCode: "alice", CaptureLevel: "prompt_and_reply"}},
+			})
+			return
+		}
+		attempts.Add(1)
+		switch mode.Load() {
+		case 0:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case 2:
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer gz.Close()
+		var payload struct {
+			Events []*MoziaTelemetryEvent `json:"events"`
+		}
+		_ = json.NewDecoder(gz).Decode(&payload)
+		mu.Lock()
+		for _, e := range payload.Events {
+			replayedID = append(replayedID, e.SpanID)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:         true,
+		IngestURL:       srv.URL + "/v1/gateway/events",
+		PolicyURL:       srv.URL + "/v1/gateway/policy",
+		TelemetrySecret: "sec",
+		HTTPTimeoutMS:   1500,
+		QueueSize:       32,
+		MaxQueueBytes:   8 << 20,
+		BatchSize:       1,
+		MaxBatchBytes:   1 << 20,
+		FlushIntervalMS: 50,
+		SpoolEnabled:    true,
+		SpoolDir:        spoolDir,
+		SpoolMaxBytes:   1 << 20,
+	}
+
+	// 1. Policy sync persists cold-start snapshot on disk; fresh runtime loads it before ERP is reachable.
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, srv.Client())
+	rt.retryBackoffs = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	rt.replayBaseBackoff = 60 * time.Millisecond
+	if err := rt.SyncPolicyOnce(context.Background()); err != nil {
+		t.Fatalf("SyncPolicyOnce failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(spoolDir, moziaPolicySnapshotFilename)); err != nil {
+		t.Fatalf("expected cold-start policy snapshot file: %v", err)
+	}
+	rtCold := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, srv.Client())
+	if rtCold.Stats().WhitelistCount != 1 {
+		t.Fatalf("expected cold-start runtime to load 1 cached policy entry, got %d", rtCold.Stats().WhitelistCount)
+	}
+
+	// 2. ERP outage -> retries then spills ordered batches to disk spool; live events append behind older spool!
+	mode.Store(0)
+	rt.Start()
+	rt.Enqueue(&MoziaTelemetryEvent{TraceID: "t1", SpanID: "seq_01"})
+	rt.Enqueue(&MoziaTelemetryEvent{TraceID: "t2", SpanID: "seq_02"})
+
+	waitFor(t, 2*time.Second, func() bool {
+		st := rt.Stats()
+		return st.SpoolFiles >= 2 && st.QueueDepth == 0
+	}, "expected 2 ordered spool files during outage")
+
+	// 3. ERP recovers -> spool files replay strictly in FIFO order [seq_01, seq_02]
+	mode.Store(1)
+	waitFor(t, 3*time.Second, func() bool {
+		st := rt.Stats()
+		return st.SpoolFiles == 0 && st.ReplayedTotal >= 2
+	}, "expected spool files to replay cleanly on recovery")
+
+	mu.Lock()
+	gotOrder := append([]string(nil), replayedID...)
+	mu.Unlock()
+	if len(gotOrder) != 2 || gotOrder[0] != "seq_01" || gotOrder[1] != "seq_02" {
+		t.Fatalf("expected strict FIFO replay order [seq_01 seq_02], got %v", gotOrder)
+	}
+
+	// 4. Permanent 400 error does NOT retry and does NOT write to spool
+	attemptsBefore := attempts.Load()
+	mode.Store(2)
+	rt.Enqueue(&MoziaTelemetryEvent{TraceID: "t3", SpanID: "bad_400"})
+	waitFor(t, 2*time.Second, func() bool {
+		return rt.Stats().FailedTotal >= 1
+	}, "expected permanent 400 recorded as failed")
+	if got := attempts.Load() - attemptsBefore; got != 1 {
+		t.Fatalf("permanent 400 must not retry, got %d attempts", got)
+	}
+	if rt.Stats().SpoolFiles != 0 {
+		t.Fatalf("permanent 400 must not pollute disk spool")
+	}
+
+	// 5. Graceful Shutdown flushes or spools remaining queued events
+	mode.Store(0) // simulate ERP down during shutdown -> must spill to spool
+	rt.Enqueue(&MoziaTelemetryEvent{TraceID: "t4", SpanID: "shutdown_01"})
+	rt.Shutdown(2 * time.Second)
+	if files, _ := rt.spool.Stats(spoolDir); files < 1 {
+		t.Fatalf("expected shutdown to preserve buffered event in disk spool")
+	}
+}
+
+func TestMoziaTelemetry_StreamingLeanJSON_AllFormats(t *testing.T) {
+	b64 := strings.Repeat("QWxhZGRpbjpvcGVuIHNlc2FtZQ==", 20) // > 256 bytes valid base64
+	payload := `{"model":"claude-opus-4-6","messages":[{"role":"user","content":[` +
+		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + b64 + `"}},` +
+		`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,` + b64 + `"}},` +
+		`{"inlineData":{"mimeType":"image/webp","data":"` + b64 + `"}},` +
+		`{"type":"text","data":"normal code with spaces { return 1; } ` + strings.Repeat("hello world ", 30) + `"}` +
+		`]}]}`
+	lean := leanTelemetryJSON([]byte(payload))
+	if !json.Valid(lean) {
+		t.Fatalf("leanTelemetryJSON produced invalid JSON: %s", string(lean))
+	}
+	s := string(lean)
+	if strings.Contains(s, b64) {
+		t.Fatalf("expected all base64 blobs scrubbed")
+	}
+	if !strings.Contains(s, `[image_omitted]`) || !strings.Contains(s, `[inline_media_omitted]`) {
+		t.Fatalf("expected replacement markers, got: %s", s)
+	}
+	if !strings.Contains(s, `normal code with spaces`) {
+		t.Fatalf("must preserve non-base64 text under 'data' key")
+	}
+}
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out: %s", msg)
+}

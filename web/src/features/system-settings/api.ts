@@ -22,6 +22,7 @@ import type {
   ConfirmPaymentComplianceResponse,
   FetchUpstreamRatiosRequest,
   LogCleanupTask,
+  MoziaTelemetryStatusResponse,
   SystemOptionsResponse,
   SystemTaskListResponse,
   SystemTaskFilters,
@@ -114,6 +115,20 @@ export async function resetModelRatios() {
 export async function getUpstreamChannels() {
   const res = await api.get<UpstreamChannelsResponse>(
     '/api/ratio_sync/channels'
+  )
+  return res.data
+}
+
+export async function getMoziaTelemetryStatus() {
+  const res = await api.get<MoziaTelemetryStatusResponse>(
+    '/api/system/mozia-telemetry/status'
+  )
+  return res.data
+}
+
+export async function syncMoziaTelemetryPolicy() {
+  const res = await api.post<MoziaTelemetryStatusResponse>(
+    '/api/system/mozia-telemetry/sync-policy'
   )
   return res.data
 }

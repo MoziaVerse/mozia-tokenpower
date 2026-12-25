@@ -24,8 +24,10 @@ const STRIPPED_HEADERS = [
 ]
 const GEMINI_V1_ACTION = /^\/v1\/models\/.+:[^/]+$/
 const REASONING_MODEL = /^(?:o[134](?:$|[-.])|gpt-[5-9](?:$|[-.])|claude-(?:3[.-]7|(?:opus|sonnet|haiku)-[4-9]|fable|mythos|[4-9])|gemini-(?:2[.-]5|[3-9])|qwen3|grok-[34]|glm-4\.[5-9]|glm-[5-9]|kimi-k[23])|(?:^|[-_/.])(?:reasoner|thinking|r1|r2|qwq)(?:$|[-_/.])/i
-const VIDEO_MODEL = /(?:^|[-_/.])(?:video|t2v|i2v|sora)(?:$|[-_/.])/i
+const VIDEO_EXCLUSION = /(?:^|[-_/.])(?:video|t2v|i2v|sora|seedance)(?:$|[-_/.])/i
+const VIDEO_API_MODEL = /(?:^|[-_/.])(?:t2v|i2v|sora|seedance|veo-\d+(?:\.\d+)*|grok-imagine-video|kling-(?:v\d+(?:\.\d+)*|video)|vidu(?:q\d+|-\d+(?:\.\d+)*)|minimax-h3)(?:$|[-_/.])/i
 const IMAGES_API_MODEL = /(?:gpt-image|chatgpt-image|dall-e|imagen|qwen-image|z-image|wanx|wan2(?:\.\d+)?-(?:image|t2i)|seedream|cogview|flux|stable-diffusion|sdxl|kolors|hidream|grok-imagine-image)/i
+const GEMINI_IMAGE_MODEL = /(?:^gemini-.*image|nano[-_ ]?banana)/i
 
 function bareModelID(id) {
   const slash = id.lastIndexOf('/')
@@ -36,19 +38,27 @@ function isReasoningModel(id) {
   return REASONING_MODEL.test(bareModelID(id))
 }
 
-function isImageGenerationModel(row) {
+function classifyModel(row) {
   const bare = bareModelID(row.id)
-  if (VIDEO_MODEL.test(bare)) return false
-  const types = row.supported_endpoint_types
-  if (Array.isArray(types) && types.includes('image-generation')) return true
-  return IMAGES_API_MODEL.test(bare)
+  const types = Array.isArray(row.supported_endpoint_types) ? row.supported_endpoint_types : []
+  if (types.includes('openai-video') || VIDEO_API_MODEL.test(bare)) return 'video'
+  if (VIDEO_EXCLUSION.test(bare)) return 'chat'
+  if (!IMAGES_API_MODEL.test(bare) && GEMINI_IMAGE_MODEL.test(bare) && types.includes('gemini')) {
+    return 'gemini-image'
+  }
+  if (types.includes('image-generation') || IMAGES_API_MODEL.test(bare)) return 'image'
+  return 'chat'
 }
 
-function selectPackages(row, imageGen = isImageGenerationModel(row)) {
-  // Image-generation models draw on /v1/images/{generations,edits}; Magpie only
-  // classifies a plugin model under "Image models" when its primary npm package
-  // is @ai-sdk/openai-compatible (it ignores `also` for PluginOpenAICompatible).
-  if (imageGen) return [CHAT]
+function selectPackages(row, kind = classifyModel(row)) {
+  // Video models draw via OpenAI-shaped /v1/videos; OpenAI-images-API models
+  // draw via /v1/images/{generations,edits} and Magpie requires primary npm
+  // @ai-sdk/openai-compatible (it ignores `also` for PluginOpenAICompatible).
+  if (kind === 'video' || kind === 'image') return [CHAT]
+  // Gemini multimodal image models (e.g. gemini-*-image, nano-banana) draw on
+  // generateContent; Magpie's pluginDrawsGemini requires CodeAssist (@ai-sdk/google)
+  // as the sole protocol (`also` must be empty).
+  if (kind === 'gemini-image') return [GOOGLE]
   const types = row.supported_endpoint_types
   const packages = Array.isArray(types) && types.length
     ? [...new Set(types.map((type) => protocols.get(type)).filter(Boolean))]
@@ -116,13 +126,19 @@ async function availableModels(key, signal) {
   for (const row of rows) {
     const id = row?.id
     if (typeof id !== 'string' || !id.trim() || Object.hasOwn(Object.prototype, id) || id === 'prototype') continue
-    const imageGen = isImageGenerationModel(row)
-    const packages = selectPackages(row, imageGen)
+    const kind = classifyModel(row)
+    const packages = selectPackages(row, kind)
     if (!packages.length) continue // e.g. an embeddings-only model is not a chat model
     const [npm, ...also] = packages
     const model = { id, name: id, api: { id, url: BASE, npm }, also }
-    if (imageGen) {
+    if (kind === 'video') {
+      model.capabilities = { output: { text: false, video: true } }
+    } else if (kind === 'image') {
       model.capabilities = { output: { text: false, image: true } }
+    } else if (kind === 'gemini-image') {
+      model.capabilities = isReasoningModel(id)
+        ? { reasoning: true, output: { text: true, image: true } }
+        : { output: { text: true, image: true } }
     } else if (isReasoningModel(id)) {
       model.capabilities = { reasoning: true }
     }

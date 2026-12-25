@@ -1,6 +1,6 @@
 {
   "name": "magpie-tokenpower",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "TokenPower model provider plugin for Magpie (OpenAI, Anthropic, Gemini multi-protocol relay)",
   "license": "MIT",
   "homepage": "https://tokenpower.link",

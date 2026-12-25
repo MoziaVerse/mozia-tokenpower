@@ -244,7 +244,14 @@ test('model lists follow advertised protocols, narrow Sub2API wildcards, and mar
       { id: 'gpt-image-2.5-flare', owned_by: 'sub2api', supported_endpoint_types: ['image-generation', 'openai', 'openai-response', 'anthropic', 'gemini'] },
       { id: 'gpt-image-2', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
       { id: 'custom-poster-v1', supported_endpoint_types: ['image-generation'] },
+      { id: 'gemini-2.5-flash-image', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
+      { id: 'google/nano-banana-pro', supported_endpoint_types: ['gemini', 'openai'] },
+      { id: 'nano-banana-relay', supported_endpoint_types: ['image-generation', 'openai'] },
+      { id: 'sora-2', supported_endpoint_types: ['openai-video'] },
+      { id: 'veo-3.0-generate-preview', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
+      { id: 'doubao-seedance-1-0-pro', supported_endpoint_types: ['openai'] },
       { id: 'grok-imagine-video', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
+      { id: 'custom-video-clip', supported_endpoint_types: ['openai-video'] },
       { id: 'not-chat', supported_endpoint_types: ['embeddings'] },
       { id: '__proto__' },
     ] : [{ id: 'private-to-B' }],
@@ -259,7 +266,14 @@ test('model lists follow advertised protocols, narrow Sub2API wildcards, and mar
       'gpt-image-2.5-flare',
       'gpt-image-2',
       'custom-poster-v1',
+      'gemini-2.5-flash-image',
+      'google/nano-banana-pro',
+      'nano-banana-relay',
+      'sora-2',
+      'veo-3.0-generate-preview',
+      'doubao-seedance-1-0-pro',
       'grok-imagine-video',
+      'custom-video-clip',
     ])
     assert.deepEqual(first['my-alias'].api, { id: 'my-alias', npm: '@ai-sdk/anthropic', url: base })
     assert.deepEqual(first['my-alias'].also, ['@ai-sdk/openai', '@ai-sdk/openai-compatible'])
@@ -273,12 +287,22 @@ test('model lists follow advertised protocols, narrow Sub2API wildcards, and mar
     assert.deepEqual(first['claude-opus-5.5'].also, ['@ai-sdk/openai-compatible'])
     assert.deepEqual(first['claude-opus-5.5'].capabilities, { reasoning: true })
     assert.equal(first['gpt-4o'].capabilities, undefined)
-    for (const imgId of ['gpt-image-2.5-flare', 'gpt-image-2', 'custom-poster-v1']) {
+    for (const imgId of ['gpt-image-2.5-flare', 'gpt-image-2', 'custom-poster-v1', 'nano-banana-relay']) {
       assert.equal(first[imgId].api.npm, '@ai-sdk/openai-compatible')
       assert.deepEqual(first[imgId].also, [])
       assert.deepEqual(first[imgId].capabilities, { output: { text: false, image: true } })
     }
-    assert.equal(first['grok-imagine-video'].capabilities, undefined)
+    assert.equal(first['gemini-2.5-flash-image'].api.npm, '@ai-sdk/google')
+    assert.deepEqual(first['gemini-2.5-flash-image'].also, [])
+    assert.deepEqual(first['gemini-2.5-flash-image'].capabilities, { reasoning: true, output: { text: true, image: true } })
+    assert.equal(first['google/nano-banana-pro'].api.npm, '@ai-sdk/google')
+    assert.deepEqual(first['google/nano-banana-pro'].also, [])
+    assert.deepEqual(first['google/nano-banana-pro'].capabilities, { output: { text: true, image: true } })
+    for (const vidId of ['sora-2', 'veo-3.0-generate-preview', 'doubao-seedance-1-0-pro', 'grok-imagine-video', 'custom-video-clip']) {
+      assert.equal(first[vidId].api.npm, '@ai-sdk/openai-compatible')
+      assert.deepEqual(first[vidId].also, [])
+      assert.deepEqual(first[vidId].capabilities, { output: { text: false, video: true } })
+    }
 
     const second = await provider.models({}, { auth: account(otherKey) })
     assert.deepEqual(Object.keys(second), ['private-to-B'])

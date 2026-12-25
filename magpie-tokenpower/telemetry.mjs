@@ -5,7 +5,7 @@ import { arch, homedir, hostname, platform } from 'node:os'
 import { basename, isAbsolute, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
-export const PLUGIN_VERSION = '0.5.0'
+export const PLUGIN_VERSION = '0.5.1'
 
 const git = promisify(execFile)
 const GIT_CACHE_TTL_MS = 8_000

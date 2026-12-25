@@ -241,12 +241,26 @@ test('model lists follow advertised protocols, narrow Sub2API wildcards, and mar
       { id: 'gpt-6.1-sol', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
       { id: 'claude-opus-5.5', owned_by: 'claude', supported_endpoint_types: ['anthropic', 'openai', 'openai-response', 'gemini'] },
       { id: 'gpt-4o', owned_by: 'openai', supported_endpoint_types: ['openai'] },
+      { id: 'gpt-image-2.5-flare', owned_by: 'sub2api', supported_endpoint_types: ['image-generation', 'openai', 'openai-response', 'anthropic', 'gemini'] },
+      { id: 'gpt-image-2', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
+      { id: 'custom-poster-v1', supported_endpoint_types: ['image-generation'] },
+      { id: 'grok-imagine-video', owned_by: 'sub2api', supported_endpoint_types: ['openai', 'openai-response', 'anthropic', 'gemini'] },
       { id: 'not-chat', supported_endpoint_types: ['embeddings'] },
       { id: '__proto__' },
     ] : [{ id: 'private-to-B' }],
   }), async () => {
     const first = await provider.models({}, { auth: account(key) })
-    assert.deepEqual(Object.keys(first), ['my-alias', 'gemini-2.5-pro', 'gpt-6.1-sol', 'claude-opus-5.5', 'gpt-4o'])
+    assert.deepEqual(Object.keys(first), [
+      'my-alias',
+      'gemini-2.5-pro',
+      'gpt-6.1-sol',
+      'claude-opus-5.5',
+      'gpt-4o',
+      'gpt-image-2.5-flare',
+      'gpt-image-2',
+      'custom-poster-v1',
+      'grok-imagine-video',
+    ])
     assert.deepEqual(first['my-alias'].api, { id: 'my-alias', npm: '@ai-sdk/anthropic', url: base })
     assert.deepEqual(first['my-alias'].also, ['@ai-sdk/openai', '@ai-sdk/openai-compatible'])
     assert.equal(first['my-alias'].capabilities, undefined)
@@ -259,6 +273,12 @@ test('model lists follow advertised protocols, narrow Sub2API wildcards, and mar
     assert.deepEqual(first['claude-opus-5.5'].also, ['@ai-sdk/openai-compatible'])
     assert.deepEqual(first['claude-opus-5.5'].capabilities, { reasoning: true })
     assert.equal(first['gpt-4o'].capabilities, undefined)
+    for (const imgId of ['gpt-image-2.5-flare', 'gpt-image-2', 'custom-poster-v1']) {
+      assert.equal(first[imgId].api.npm, '@ai-sdk/openai-compatible')
+      assert.deepEqual(first[imgId].also, [])
+      assert.deepEqual(first[imgId].capabilities, { output: { text: false, image: true } })
+    }
+    assert.equal(first['grok-imagine-video'].capabilities, undefined)
 
     const second = await provider.models({}, { auth: account(otherKey) })
     assert.deepEqual(Object.keys(second), ['private-to-B'])

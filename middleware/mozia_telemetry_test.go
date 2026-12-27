@@ -733,6 +733,227 @@ func TestTrimTelemetryRequestJSONStripsToolsAndPreservesValidJSON(t *testing.T) 
 	}
 }
 
+func TestMoziaTelemetry_StreamingScrub_OversizedMultimodalAnd16MiBLimit(t *testing.T) {
+	if moziaMaxRawReadBytes != 16<<20 {
+		t.Fatalf("expected moziaMaxRawReadBytes == 16 MiB, got %d", moziaMaxRawReadBytes)
+	}
+
+	const rawKey = "fixtureOversized01"
+	fp := ComputeMoziaKeyFingerprint("sk-" + rawKey)
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:      true,
+		QueueSize:    16,
+		MaxBodyBytes: 196608,
+		BatchSize:    10,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{
+		KeyID:        "key_over",
+		Fingerprint:  fp,
+		MemberCode:   "alice",
+		CaptureLevel: "prompt_and_reply",
+	}})
+
+	engine := gin.New()
+	engine.Use(MoziaContextCaptureAndStrip())
+	v1 := engine.Group("/v1")
+	v1.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1.Use(MoziaTelemetryCaptureWithRuntime(rt))
+
+	var downstreamBodyLen int
+	var downstreamHasRawImg bool
+	v1.POST("/responses", func(c *gin.Context) {
+		b, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			t.Errorf("downstream read body error: %v", err)
+		}
+		downstreamBodyLen = len(b)
+		downstreamHasRawImg = bytes.Contains(b, []byte(strings.Repeat("Q", 1024)))
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_big\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":238454,\"output_tokens\":505}}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
+	})
+
+	// 1. > 20 MiB raw request (18 MiB+ inline base64 images BEFORE model/tools/reasoning/user text).
+	// Streaming scrub must discard base64 on the fly so model & metadata survive well within 16 MiB!
+	bigImg := "data:image/png;base64," + strings.Repeat("Q", 9*1024*1024)
+	bigPDF := "data:application/pdf;base64," + strings.Repeat("R", 9*1024*1024)
+	bigB64Data := strings.Repeat("S", 3*1024*1024)
+	body1 := `{"input":[` +
+		`{"role":"user","content":[{"type":"input_image","image_url":"` + bigImg + `"},{"type":"input_file","file_data":"` + bigPDF + `"},{"type":"image","source":{"type":"base64","data":"` + bigB64Data + `"}},{"type":"input_text","text":"KEEP_FINAL_USER_TURN"}]}],` +
+		`"tools":[{"type":"function","name":"exec_command"}],` +
+		`"reasoning":{"effort":"xhigh"},` +
+		`"model":"gpt-6.3-astra"}`
+
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body1))
+	req1.Header.Set("Content-Type", "application/json")
+	w1 := httptest.NewRecorder()
+	engine.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w1.Code)
+	}
+	if downstreamBodyLen != len(body1) || !downstreamHasRawImg {
+		t.Fatalf("downstream must receive complete unmodified body (got len=%d want %d, hasRawImg=%v)", downstreamBodyLen, len(body1), downstreamHasRawImg)
+	}
+	ev1 := <-rt.queue
+	if ev1.Model != "gpt-6.3-astra" {
+		t.Fatalf("expected model=gpt-6.3-astra after streaming scrub of 21MiB multimodal body, got %q", ev1.Model)
+	}
+	if ev1.ToolsConfigured != "yes" || ev1.ReasoningEffort != "xhigh" {
+		t.Fatalf("expected tools_configured=yes reasoning_effort=xhigh, got tools=%q effort=%q", ev1.ToolsConfigured, ev1.ReasoningEffort)
+	}
+	if !json.Valid([]byte(ev1.RequestBody)) {
+		t.Fatalf("expected valid JSON RequestBody after scrub & trim")
+	}
+	if !strings.Contains(ev1.RequestBody, "KEEP_FINAL_USER_TURN") || !strings.Contains(ev1.RequestBody, "[inline_media_omitted]") || !strings.Contains(ev1.RequestBody, "[image_omitted]") {
+		t.Fatalf("expected user prompt and media omission markers preserved in RequestBody")
+	}
+	if strings.Contains(ev1.RequestBody, strings.Repeat("Q", 256)) || strings.Contains(ev1.RequestBody, strings.Repeat("S", 256)) {
+		t.Fatalf("raw base64 leaked into telemetry RequestBody")
+	}
+
+	// 2. > 2 MiB pure-text request (3 MiB, below 16 MiB cap) on metrics_only key:
+	// must still parse model/tools/effort cleanly while keeping RequestBody empty.
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{
+		KeyID:        "key_metrics",
+		Fingerprint:  fp,
+		MemberCode:   "alice",
+		CaptureLevel: "metrics_only",
+	}})
+	body2 := `{"input":[{"role":"user","content":"` + strings.Repeat("hello world ", 260000) + `"}],"tools":[{"name":"bash"}],"reasoning":{"effort":"high"},"model":"gpt-6.3-astra"}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body2))
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	engine.ServeHTTP(w2, req2)
+	ev2 := <-rt.queue
+	if ev2.Model != "gpt-6.3-astra" || ev2.ToolsConfigured != "yes" || ev2.ReasoningEffort != "high" {
+		t.Fatalf("metrics_only >2MiB body metadata mismatch: model=%q tools=%q effort=%q", ev2.Model, ev2.ToolsConfigured, ev2.ReasoningEffort)
+	}
+	if ev2.RequestBody != "" {
+		t.Fatalf("metrics_only must keep RequestBody empty, got len=%d", len(ev2.RequestBody))
+	}
+}
+
+func TestMoziaTelemetry_ModelFallbacks_OriginalModelContext_ResponseModel_AndPartialPrefix(t *testing.T) {
+	const rawKey = "fixtureFallback01"
+	fp := ComputeMoziaKeyFingerprint("sk-" + rawKey)
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:      true,
+		QueueSize:    16,
+		MaxBodyBytes: 65536,
+		BatchSize:    10,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{
+		KeyID:        "key_fb",
+		Fingerprint:  fp,
+		MemberCode:   "bob",
+		CaptureLevel: "prompt_and_reply",
+	}})
+
+	engine := gin.New()
+	engine.Use(MoziaContextCaptureAndStrip())
+	v1 := engine.Group("/v1")
+	v1.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1.Use(MoziaTelemetryCaptureWithRuntime(rt))
+
+	// Route A: downstream distributor sets original_model even when request body cannot be parsed as JSON.
+	v1.POST("/responses", func(c *gin.Context) {
+		c.Set("original_model", "gpt-6.3-astra")
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ctx\",\"model\":\"upstream-mapped-model\"}}\n\n"))
+	})
+	// Route B: no original_model in gin context -> falls back to Anthropic SSE message.model.
+	v1.POST("/messages", func(c *gin.Context) {
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-4-6\"}}\n\n"))
+		_, _ = c.Writer.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"))
+	})
+	// Route C: non-streaming JSON response fallback -> reads top-level response model.
+	v1.POST("/chat/completions", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"id": "chatcmpl_fb", "model": "deepseek-v3.2", "usage": gin.H{"prompt_tokens": 10, "completion_tokens": 5}})
+	})
+
+	// Case A: truncated/invalid request JSON -> falls back to original_model (takes precedence over upstream-mapped response model).
+	reqA := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":[{"role":"user","content":"truncated`))
+	engine.ServeHTTP(httptest.NewRecorder(), reqA)
+	evA := <-rt.queue
+	if evA.Model != "gpt-6.3-astra" {
+		t.Fatalf("expected fallback to original_model=gpt-6.3-astra, got %q", evA.Model)
+	}
+
+	// Case B: missing model in request & context -> falls back to SSE message.model.
+	reqB := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	engine.ServeHTTP(httptest.NewRecorder(), reqB)
+	evB := <-rt.queue
+	if evB.Model != "claude-opus-4-6" {
+		t.Fatalf("expected fallback to Anthropic SSE response model=claude-opus-4-6, got %q", evB.Model)
+	}
+
+	// Case C: missing model in request & context -> falls back to non-SSE JSON response model.
+	reqC := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	engine.ServeHTTP(httptest.NewRecorder(), reqC)
+	evC := <-rt.queue
+	if evC.Model != "deepseek-v3.2" {
+		t.Fatalf("expected fallback to JSON response model=deepseek-v3.2, got %q", evC.Model)
+	}
+
+	// Case D: truncated JSON prefix (simulating >16MiB pure-text cut) still extracts top-level model/tools/effort.
+	truncatedPrefix := []byte(`{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh"},"tools":[{"type":"function","name":"bash"}],"input":[{"role":"user","content":"very long truncated text...`)
+	metaD := parseTelemetryRequestMeta(truncatedPrefix, "/v1/responses")
+	if metaD.Model != "gpt-6.3-astra" || metaD.ReasoningEffort != "xhigh" || metaD.ToolsConfigured != "yes" {
+		t.Fatalf("partial prefix parser failed: %+v", metaD)
+	}
+}
+
+func TestMoziaTelemetry_ScrubInlineMediaStream_EdgeCases(t *testing.T) {
+	// 1. Escaped quotes & backslashes straddling the 32 KiB bufio buffer boundary in a normal long string,
+	//    a string ending in an escaped backslash (\\"), plus literal `"data": "data"` followed by a real base64 data field.
+	longText := strings.Repeat("a", 32760) + `\"escaped\" \\\"still_inside` + strings.Repeat("b", 1000) + `\\`
+	b64 := strings.Repeat("QWxhZGRpbjpvcGVuIHNlc2FtZQ==", 20)
+	payload := `{"model":"gpt-6.3-astra","note":"` + longText + `","data":"data","img":{"data":"` + b64 + `"}}`
+	out, truncated, err := scrubInlineMediaStream(strings.NewReader(payload), 1<<20, 1<<20)
+	if err != nil {
+		t.Fatalf("scrubInlineMediaStream error: %v", err)
+	}
+	if truncated {
+		t.Fatalf("expected not truncated")
+	}
+	if !json.Valid(out) {
+		t.Fatalf("scrubInlineMediaStream produced invalid JSON")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal scrubbed output: %v", err)
+	}
+	if parsed["data"] != "data" {
+		t.Fatalf("expected literal data=data preserved, got %v", parsed["data"])
+	}
+	imgObj, _ := parsed["img"].(map[string]any)
+	if imgObj["data"] != "[image_omitted]" {
+		t.Fatalf("expected img.data scrubbed to [image_omitted], got %v", imgObj["data"])
+	}
+
+	// 2. Output ceiling is strictly enforced when pure text exceeds maxOutBytes.
+	hugePureText := `{"model":"gpt-6.3-astra","text":"` + strings.Repeat("x", 10000) + `"}`
+	out2, truncated2, err2 := scrubInlineMediaStream(strings.NewReader(hugePureText), 1<<20, 1024)
+	if err2 != nil {
+		t.Fatalf("scrubInlineMediaStream capped error: %v", err2)
+	}
+	if !truncated2 || len(out2) != 1024 {
+		t.Fatalf("expected truncated=true and len=1024, got truncated=%v len=%d", truncated2, len(out2))
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

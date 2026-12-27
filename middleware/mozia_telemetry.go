@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -31,8 +32,9 @@ import (
 type moziaReqCtxKey struct{}
 
 const (
-	moziaBypassSkewSec   = int64(300)
-	moziaMaxRawReadBytes = 2 << 20 // 2 MiB raw read ceiling before streaming base64 scrub
+	moziaBypassSkewSec      = int64(300)
+	moziaMaxRawReadBytes    = 16 << 20  // 16 MiB post-scrub request body ceiling in telemetry capture
+	moziaMaxStreamScanBytes = 128 << 20 // 128 MiB raw streaming scan ceiling while stripping base64 media
 )
 
 // Native client session headers matching Magpie's battle-tested sessionHeaders list.
@@ -1308,7 +1310,7 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 		if captureLevel == "" {
 			captureLevel = "prompt_and_reply"
 		}
-		rawReqBytes := captureRequestBodyBounded(c, cfg.MaxBodyBytes, captureLevel != "metrics_only")
+		rawReqBytes := captureRequestBodyBounded(c, cfg.MaxBodyBytes)
 		reqMeta := parseTelemetryRequestMeta(rawReqBytes, c.Request.URL.Path)
 		var reqBytes []byte
 		if captureLevel != "metrics_only" && len(rawReqBytes) > 0 {
@@ -1338,6 +1340,21 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 			errType = "http_error"
 		}
 
+		model := reqMeta.Model
+		if model == "" || model == "unknown" {
+			if ctxModel := strings.TrimSpace(common.GetContextKeyString(c, constant.ContextKeyOriginalModel)); ctxModel != "" {
+				model = truncateString(ctxModel, 128)
+			}
+		}
+		if model == "" || model == "unknown" {
+			if respModel := strings.TrimSpace(tee.responseModel); respModel != "" {
+				model = truncateString(respModel, 128)
+			}
+		}
+		if model == "" {
+			model = "unknown"
+		}
+
 		evt := &MoziaTelemetryEvent{
 			TraceID:         randomHex(16),
 			SpanID:          randomHex(8),
@@ -1350,7 +1367,7 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 			DefaultProject:  entry.DefaultProject,
 			Path:            c.Request.URL.Path,
 			Protocol:        protocol,
-			Model:           reqMeta.Model,
+			Model:           model,
 			ResponseMode:    tee.responseMode(),
 			ReasoningEffort: reqMeta.ReasoningEffort,
 			ToolsConfigured: reqMeta.ToolsConfigured,
@@ -1438,6 +1455,16 @@ func hasNonEmptyJSONArray(raw json.RawMessage) bool {
 	return len(trimmed) > 2 && trimmed[0] == '['
 }
 
+func normalizeReasoningEffort(effort string) string {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return effort
+	default:
+		return ""
+	}
+}
+
 func parseTelemetryRequestMeta(reqBytes []byte, path string) telemetryReqMeta {
 	meta := telemetryReqMeta{Model: "unknown"}
 	if m := moziaGeminiPathRe.FindStringSubmatch(path); len(m) == 2 && m[1] != "" {
@@ -1448,6 +1475,7 @@ func parseTelemetryRequestMeta(reqBytes []byte, path string) telemetryReqMeta {
 	}
 	var payload telemetryReqMetaPayload
 	if err := json.Unmarshal(reqBytes, &payload); err != nil {
+		parseTelemetryRequestMetaPartial(reqBytes, &meta)
 		return meta
 	}
 	if model := strings.TrimSpace(payload.Model); model != "" {
@@ -1471,16 +1499,189 @@ func parseTelemetryRequestMeta(reqBytes []byte, path string) telemetryReqMeta {
 	if effort == "" && payload.GenerationConfig != nil && payload.GenerationConfig.ThinkingConfig != nil {
 		effort = payload.GenerationConfig.ThinkingConfig.ThinkingLevel
 	}
-	effort = strings.ToLower(strings.TrimSpace(effort))
-	switch effort {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-		meta.ReasoningEffort = effort
-	}
+	meta.ReasoningEffort = normalizeReasoningEffort(effort)
 	return meta
 }
 
+func skipJSONWhitespace(raw []byte, i int) int {
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	return i
+}
+
+// scanJSONStringEnd returns the index of the closing '"' for a JSON string literal starting at raw[start] == '"',
+// or -1 if the string is truncated before closing.
+func scanJSONStringEnd(raw []byte, start int) int {
+	n := len(raw)
+	for j := start + 1; j < n; j++ {
+		if raw[j] == '\\' {
+			j++
+			continue
+		}
+		if raw[j] == '"' {
+			return j
+		}
+	}
+	return -1
+}
+
+// scanJSONValueEnd returns the index right AFTER a complete JSON value starting at raw[start],
+// or -1 if the value is truncated or malformed before completion.
+func scanJSONValueEnd(raw []byte, start int) int {
+	n := len(raw)
+	if start >= n {
+		return -1
+	}
+	switch raw[start] {
+	case '"':
+		end := scanJSONStringEnd(raw, start)
+		if end < 0 {
+			return -1
+		}
+		return end + 1
+	case '{', '[':
+		depth := 0
+		for i := start; i < n; i++ {
+			switch raw[i] {
+			case '"':
+				end := scanJSONStringEnd(raw, i)
+				if end < 0 {
+					return -1
+				}
+				i = end
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return -1
+	default:
+		i := start
+		for i < n && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' &&
+			raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' {
+			i++
+		}
+		if i == start {
+			return -1
+		}
+		return i
+	}
+}
+
+func decodeJSONStringRaw(literal []byte) (string, bool) {
+	if len(literal) < 2 || literal[0] != '"' || literal[len(literal)-1] != '"' {
+		return "", false
+	}
+	inner := literal[1 : len(literal)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return string(inner), true
+	}
+	var s string
+	if err := json.Unmarshal(literal, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// parseTelemetryRequestMetaPartial extracts top-level metadata from a truncated JSON prefix
+// when even the post-scrub body exceeded moziaMaxRawReadBytes.
+func parseTelemetryRequestMetaPartial(raw []byte, meta *telemetryReqMeta) {
+	n := len(raw)
+	i := skipJSONWhitespace(raw, 0)
+	if i >= n || raw[i] != '{' {
+		return
+	}
+	i++
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n' || raw[i] == ',') {
+			i++
+		}
+		if i >= n || raw[i] == '}' || raw[i] != '"' {
+			return
+		}
+		keyEnd := scanJSONStringEnd(raw, i)
+		if keyEnd < 0 {
+			return
+		}
+		key, ok := decodeJSONStringRaw(raw[i : keyEnd+1])
+		if !ok {
+			return
+		}
+		i = skipJSONWhitespace(raw, keyEnd+1)
+		if i >= n || raw[i] != ':' {
+			return
+		}
+		i = skipJSONWhitespace(raw, i+1)
+		if i >= n {
+			return
+		}
+		valStart := i
+		valEnd := scanJSONValueEnd(raw, valStart)
+
+		switch key {
+		case "model":
+			if valEnd > valStart && raw[valStart] == '"' {
+				if model, ok := decodeJSONStringRaw(raw[valStart:valEnd]); ok {
+					if trimmed := strings.TrimSpace(model); trimmed != "" {
+						meta.Model = truncateString(trimmed, 128)
+					}
+				}
+			}
+		case "reasoning_effort":
+			if meta.ReasoningEffort == "" && valEnd > valStart && raw[valStart] == '"' {
+				if s, ok := decodeJSONStringRaw(raw[valStart:valEnd]); ok {
+					if eff := normalizeReasoningEffort(s); eff != "" {
+						meta.ReasoningEffort = eff
+					}
+				}
+			}
+		case "tools", "functions":
+			if raw[valStart] == '[' {
+				p := skipJSONWhitespace(raw, valStart+1)
+				if p < n && raw[p] != ']' {
+					meta.ToolsConfigured = "yes"
+				}
+			}
+		case "reasoning", "output_config":
+			if meta.ReasoningEffort == "" && valEnd > valStart && raw[valStart] == '{' {
+				var obj struct {
+					Effort string `json:"effort"`
+				}
+				if json.Unmarshal(raw[valStart:valEnd], &obj) == nil {
+					if eff := normalizeReasoningEffort(obj.Effort); eff != "" {
+						meta.ReasoningEffort = eff
+					}
+				}
+			}
+		case "generationConfig":
+			if meta.ReasoningEffort == "" && valEnd > valStart && raw[valStart] == '{' {
+				var obj struct {
+					ThinkingConfig *struct {
+						ThinkingLevel string `json:"thinkingLevel"`
+					} `json:"thinkingConfig"`
+				}
+				if json.Unmarshal(raw[valStart:valEnd], &obj) == nil && obj.ThinkingConfig != nil {
+					if eff := normalizeReasoningEffort(obj.ThinkingConfig.ThinkingLevel); eff != "" {
+						meta.ReasoningEffort = eff
+					}
+				}
+			}
+		}
+
+		if valEnd < 0 {
+			return
+		}
+		i = valEnd
+	}
+}
+
 // leanTelemetryJSON strips bulky inline base64 images/binary payloads BEFORE truncating
-// to maxBytes using a single-pass JSON string scanner (zero map[string]any tree allocation).
+// to maxBytes using the streaming JSON string scanner (zero map[string]any tree allocation).
 func leanTelemetryJSON(raw []byte) []byte {
 	if len(raw) == 0 {
 		return raw
@@ -1493,7 +1694,11 @@ func leanTelemetryJSON(raw []byte) []byte {
 		!bytes.Contains(raw, []byte(`"inline_data"`)) {
 		return raw
 	}
-	return scrubInlineMediaRaw(raw)
+	out, _, err := scrubInlineMediaStream(bytes.NewReader(raw), int64(len(raw)), len(raw))
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 func looksLikeBase64Payload(content []byte) bool {
@@ -1513,83 +1718,242 @@ func looksLikeBase64Payload(content []byte) bool {
 	return true
 }
 
-func scrubInlineMediaRaw(raw []byte) []byte {
-	n := len(raw)
-	var out bytes.Buffer
-	lastCopied := 0
-	expectingDataVal := false
-	changed := false
+func updateTrailingBackslashes(prev int, chunk []byte) int {
+	n := 0
+	for i := len(chunk) - 1; i >= 0 && chunk[i] == '\\'; i-- {
+		n++
+	}
+	if n == len(chunk) {
+		return prev + n
+	}
+	return n
+}
 
-	for i := 0; i < n; i++ {
-		b := raw[i]
+// scrubInlineMediaStream reads JSON from r (memory or disk BodyStorage) through a small buffered reader,
+// stripping bulky inline base64 images/audio/PDF strings in-flight without materializing raw media
+// payloads in Go heap memory, and capping the post-scrub output at maxOutBytes.
+func scrubInlineMediaStream(r io.Reader, maxRawBytes int64, maxOutBytes int) ([]byte, bool, error) {
+	if maxRawBytes <= 0 {
+		maxRawBytes = moziaMaxStreamScanBytes
+	}
+	if maxOutBytes <= 0 {
+		maxOutBytes = moziaMaxRawReadBytes
+	}
+
+	br := bufio.NewReaderSize(io.LimitReader(r, maxRawBytes), 32*1024)
+	var out bytes.Buffer
+	strBuf := make([]byte, 0, 272)
+	expectingDataVal := false
+	truncated := false
+
+	writeByte := func(b byte) bool {
+		if out.Len() >= maxOutBytes {
+			truncated = true
+			return false
+		}
+		_ = out.WriteByte(b)
+		return true
+	}
+	writeBytes := func(p []byte) bool {
+		if len(p) == 0 {
+			return true
+		}
+		rem := maxOutBytes - out.Len()
+		if rem <= 0 {
+			truncated = true
+			return false
+		}
+		if len(p) > rem {
+			_, _ = out.Write(p[:rem])
+			truncated = true
+			return false
+		}
+		_, _ = out.Write(p)
+		return true
+	}
+
+	for {
+		b, err := br.ReadByte()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
 		if b != '"' {
 			if expectingDataVal && b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != ':' {
+				expectingDataVal = false
+			}
+			if !writeByte(b) {
+				break
+			}
+			continue
+		}
+
+		// Phase A: read up to 257 content bytes (and finish any trailing escape pair) to classify this string.
+		strBuf = strBuf[:0]
+		escaped := false
+		closed := false
+		hitEOF := false
+		for len(strBuf) <= 256 || escaped {
+			c, rerr := br.ReadByte()
+			if rerr == io.EOF {
+				hitEOF = true
+				truncated = true
+				break
+			}
+			if rerr != nil {
+				return nil, false, rerr
+			}
+			if escaped {
+				strBuf = append(strBuf, c)
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				strBuf = append(strBuf, c)
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				closed = true
+				break
+			}
+			strBuf = append(strBuf, c)
+		}
+
+		if hitEOF {
+			_ = writeByte('"')
+			_ = writeBytes(strBuf)
+			break
+		}
+
+		// Short string (<= 256 content bytes): never scrubbed; only check if it is the "data" key.
+		if closed {
+			if !writeByte('"') || !writeBytes(strBuf) || !writeByte('"') {
+				break
+			}
+			if bytes.Equal(strBuf, []byte("data")) {
+				expectingDataVal = false
+				hitLimit := false
+				for {
+					nb, rerr := br.ReadByte()
+					if rerr == io.EOF {
+						break
+					}
+					if rerr != nil {
+						return nil, false, rerr
+					}
+					if nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' {
+						if !writeByte(nb) {
+							hitLimit = true
+							break
+						}
+						continue
+					}
+					if nb == ':' {
+						expectingDataVal = true
+						if !writeByte(nb) {
+							hitLimit = true
+						}
+						break
+					}
+					_ = br.UnreadByte()
+					break
+				}
+				if hitLimit {
+					break
+				}
+			} else {
 				expectingDataVal = false
 			}
 			continue
 		}
 
-		// Scan complete JSON string literal raw[start:end+1].
-		start := i
-		end := -1
-		for j := i + 1; j < n; j++ {
-			if raw[j] == '\\' {
-				j++
-				continue
-			}
-			if raw[j] == '"' {
-				end = j
-				break
-			}
-		}
-		if end < 0 {
-			break
-		}
-
-		// Check if this string is an object key (followed by optional whitespace + ':').
-		k := end + 1
-		for k < n && (raw[k] == ' ' || raw[k] == '\t' || raw[k] == '\r' || raw[k] == '\n') {
-			k++
-		}
-		content := raw[start+1 : end]
-		if k < n && raw[k] == ':' {
-			expectingDataVal = bytes.Equal(content, []byte("data"))
-			i = end
-			continue
-		}
-
+		// Long string (> 256 content bytes): decide whether to skip in-stream and replace, or copy through.
 		var replacement []byte
-		if len(content) > 256 {
-			if bytes.HasPrefix(content, []byte("data:image/")) ||
-				bytes.HasPrefix(content, []byte("data:audio/")) ||
-				bytes.HasPrefix(content, []byte("data:application/pdf;base64,")) {
-				replacement = []byte(`"[inline_media_omitted]"`)
-			} else if expectingDataVal && looksLikeBase64Payload(content) {
-				replacement = []byte(`"[image_omitted]"`)
-			}
+		if bytes.HasPrefix(strBuf, []byte("data:image/")) ||
+			bytes.HasPrefix(strBuf, []byte("data:audio/")) ||
+			bytes.HasPrefix(strBuf, []byte("data:application/pdf;base64,")) {
+			replacement = []byte(`"[inline_media_omitted]"`)
+		} else if expectingDataVal && looksLikeBase64Payload(strBuf) {
+			replacement = []byte(`"[image_omitted]"`)
 		}
 		expectingDataVal = false
 
 		if replacement != nil {
-			if !changed {
-				out.Grow(min(n, 64*1024))
-				changed = true
+			trailingSlashes := 0
+			closedInSkip := false
+			for {
+				slice, rerr := br.ReadSlice('"')
+				if rerr == bufio.ErrBufferFull {
+					trailingSlashes = updateTrailingBackslashes(trailingSlashes, slice)
+					continue
+				}
+				if rerr == nil {
+					bs := updateTrailingBackslashes(trailingSlashes, slice[:len(slice)-1])
+					if bs%2 == 1 {
+						trailingSlashes = 0
+						continue
+					}
+					closedInSkip = true
+					break
+				}
+				if rerr == io.EOF {
+					truncated = true
+					break
+				}
+				return nil, false, rerr
 			}
-			out.Write(raw[lastCopied:start])
-			out.Write(replacement)
-			lastCopied = end + 1
+			if !closedInSkip {
+				break
+			}
+			if !writeBytes(replacement) {
+				break
+			}
+			continue
 		}
-		i = end
+
+		// Normal long string: emit prefix and stream-copy until the unescaped closing quote.
+		if !writeByte('"') || !writeBytes(strBuf) {
+			break
+		}
+		trailingSlashes := 0
+		stopAll := false
+		for {
+			slice, rerr := br.ReadSlice('"')
+			if len(slice) > 0 && !writeBytes(slice) {
+				stopAll = true
+				break
+			}
+			if rerr == bufio.ErrBufferFull {
+				trailingSlashes = updateTrailingBackslashes(trailingSlashes, slice)
+				continue
+			}
+			if rerr == nil {
+				bs := updateTrailingBackslashes(trailingSlashes, slice[:len(slice)-1])
+				if bs%2 == 1 {
+					trailingSlashes = 0
+					continue
+				}
+				break
+			}
+			if rerr == io.EOF {
+				truncated = true
+				stopAll = true
+				break
+			}
+			return nil, false, rerr
+		}
+		if stopAll {
+			break
+		}
 	}
 
-	if !changed {
-		return raw
-	}
-	out.Write(raw[lastCopied:])
-	return out.Bytes()
+	return out.Bytes(), truncated, nil
 }
 
-func captureRequestBodyBounded(c *gin.Context, maxBytes int, scrubImages bool) []byte {
+func captureRequestBodyBounded(c *gin.Context, maxBytes int) []byte {
 	seeker, err := common.GetRequestBody(c)
 	if err != nil || seeker == nil {
 		return nil
@@ -1598,19 +1962,22 @@ func captureRequestBodyBounded(c *gin.Context, maxBytes int, scrubImages bool) [
 	if !ok {
 		return nil
 	}
-	readLimit := int64(maxBytes)
-	if scrubImages && readLimit < moziaMaxRawReadBytes {
-		readLimit = moziaMaxRawReadBytes
+	outLimit := maxBytes
+	if outLimit < moziaMaxRawReadBytes {
+		outLimit = moziaMaxRawReadBytes
 	}
-	data, err := io.ReadAll(io.LimitReader(reader, readLimit))
+	rawScanLimit := int64(moziaMaxStreamScanBytes)
+	if constant.MaxRequestBodyMB > 0 {
+		if configured := int64(constant.MaxRequestBodyMB) << 20; configured > rawScanLimit {
+			rawScanLimit = configured
+		}
+	}
+	data, _, readErr := scrubInlineMediaStream(reader, rawScanLimit, outLimit)
 	_, _ = seeker.Seek(0, io.SeekStart)
 	// Keep c.Request.Body readable for handlers that read it directly instead of common.GetRequestBody.
 	c.Request.Body = io.NopCloser(reader)
-	if err != nil {
+	if readErr != nil {
 		return nil
-	}
-	if scrubImages {
-		data = leanTelemetryJSON(data)
 	}
 	return data
 }
@@ -1777,6 +2144,7 @@ type moziaResponseTee struct {
 	streamErrors           []string
 
 	responseID      string
+	responseModel   string
 	firstTextMS     *int64
 	inputTokens     *int64
 	outputTokens    *int64
@@ -1974,6 +2342,35 @@ func (t *moziaResponseTee) parsePayloadJSON(raw []byte, isStream bool) {
 			}
 		} else if id, ok := event["id"].(string); ok && strings.TrimSpace(id) != "" {
 			t.responseID = strings.TrimSpace(id)
+		}
+	}
+	// Capture response model as fallback if request-body parsing could not resolve model.
+	if t.responseModel == "" {
+		var candidate string
+		if respObj, ok := event["response"].(map[string]any); ok {
+			if m, ok := respObj["model"].(string); ok {
+				candidate = strings.TrimSpace(m)
+			}
+		}
+		if candidate == "" {
+			if msgObj, ok := event["message"].(map[string]any); ok {
+				if m, ok := msgObj["model"].(string); ok {
+					candidate = strings.TrimSpace(m)
+				}
+			}
+		}
+		if candidate == "" {
+			if m, ok := event["model"].(string); ok {
+				candidate = strings.TrimSpace(m)
+			}
+		}
+		if candidate == "" {
+			if m, ok := event["modelVersion"].(string); ok {
+				candidate = strings.TrimSpace(m)
+			}
+		}
+		if candidate != "" {
+			t.responseModel = truncateString(candidate, 128)
 		}
 	}
 

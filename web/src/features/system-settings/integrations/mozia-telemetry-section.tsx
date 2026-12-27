@@ -40,12 +40,12 @@ const telemetrySchema = z.object({
     policy_url: z.string(),
     telemetry_secret: z.string(),
     policy_refresh_seconds: z.coerce.number().min(10).max(3600),
-    http_timeout_ms: z.coerce.number().min(500).max(30000),
+    http_timeout_ms: z.coerce.number().min(500).max(120000),
     queue_size: z.coerce.number().min(64).max(65536),
     max_queue_bytes: z.coerce.number().min(1048576).max(268435456),
     max_body_bytes: z.coerce.number().min(4096).max(4194304),
     batch_size: z.coerce.number().min(1).max(200),
-    max_batch_bytes: z.coerce.number().min(131072).max(8388608),
+    max_batch_bytes: z.coerce.number().min(65536).max(8388608),
     flush_interval_ms: z.coerce.number().min(200).max(30000),
     spool_enabled: z.boolean(),
     spool_dir: z.string(),
@@ -450,7 +450,7 @@ export function MoziaTelemetrySection({
                     <Input
                       type='number'
                       min={500}
-                      max={30000}
+                      max={120000}
                       disabled={!enabled}
                       {...safeNumberFieldProps(field)}
                     />
@@ -569,14 +569,14 @@ export function MoziaTelemetrySection({
                   <FormControl>
                     <Input
                       type='number'
-                      min={131072}
+                      min={65536}
                       max={8388608}
                       disabled={!enabled}
                       {...safeNumberFieldProps(field)}
                     />
                   </FormControl>
                   <FormDescription>
-                    默认 4 MiB（4194304），达到上限提前刷批，避免触发 ERP 10 MiB 限制。
+                    默认 512 KiB（524288），达到上限提前刷批；遇跨境超时或 413 时自动拆批重放，避免队头阻塞。
                   </FormDescription>
                   <FormMessage />
                 </FormItem>

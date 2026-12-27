@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -256,13 +258,10 @@ func NewMoziaTelemetryRuntime(getSetting func() system_setting.MoziaTelemetrySet
 	if qSize <= 0 {
 		qSize = 256
 	}
-	timeoutMS := cfg.HTTPTimeoutMS
-	if timeoutMS <= 0 {
-		timeoutMS = 8000
-	}
 	if client == nil {
+		// Leave Client.Timeout unset (0) so per-request context.WithTimeout dynamically
+		// honors runtime updates to mozia_telemetry.http_timeout_ms without restart.
 		client = &http.Client{
-			Timeout: time.Duration(timeoutMS) * time.Millisecond,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -421,7 +420,7 @@ func (r *MoziaTelemetryRuntime) SyncPolicyOnce(ctx context.Context) error {
 	if !cfg.Enabled || cfg.PolicyURL == "" || cfg.TelemetrySecret == "" {
 		return nil
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.HTTPTimeoutMS)*time.Millisecond)
+	reqCtx, cancel := context.WithTimeout(ctx, effectiveHTTPTimeout(cfg))
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cfg.PolicyURL, nil)
@@ -547,11 +546,19 @@ func effectiveMaxQueueBytes(cfg system_setting.MoziaTelemetrySetting) int64 {
 	return 32 * 1024 * 1024
 }
 
+func effectiveHTTPTimeout(cfg system_setting.MoziaTelemetrySetting) time.Duration {
+	timeoutMS := cfg.HTTPTimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 30000
+	}
+	return time.Duration(timeoutMS) * time.Millisecond
+}
+
 func effectiveMaxBatchBytes(cfg system_setting.MoziaTelemetrySetting) int64 {
 	if cfg.MaxBatchBytes > 0 {
 		return int64(cfg.MaxBatchBytes)
 	}
-	return 4 * 1024 * 1024
+	return 512 * 1024
 }
 
 // Enqueue places an event into the bounded queue without blocking.
@@ -643,7 +650,7 @@ func compressTelemetryBatch(batch []*MoziaTelemetryEvent) ([]byte, error) {
 		return nil, err
 	}
 	var gzBuf bytes.Buffer
-	gz, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	gz, err := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
 	if err != nil {
 		return nil, err
 	}
@@ -657,17 +664,44 @@ func compressTelemetryBatch(batch []*MoziaTelemetryEvent) ([]byte, error) {
 	return gzBuf.Bytes(), nil
 }
 
-func (r *MoziaTelemetryRuntime) postCompressedBatch(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte) (moziaDeliveryStatus, string) {
-	timeoutMS := cfg.HTTPTimeoutMS
-	if timeoutMS <= 0 {
-		timeoutMS = 8000
+func decompressTelemetryBatch(gzData []byte) ([]*MoziaTelemetryEvent, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(gzData))
+	if err != nil {
+		return nil, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMS)*time.Millisecond)
+	defer gz.Close()
+
+	var payload struct {
+		Events []*MoziaTelemetryEvent `json:"events"`
+	}
+	if err := json.NewDecoder(io.LimitReader(gz, 32<<20)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return payload.Events, nil
+}
+
+func isSplittableTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (r *MoziaTelemetryRuntime) postCompressedBatch(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte) (moziaDeliveryStatus, bool, string) {
+	reqCtx, cancel := context.WithTimeout(ctx, effectiveHTTPTimeout(cfg))
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.IngestURL, bytes.NewReader(gzData))
 	if err != nil {
-		return deliveryPermanentErr, err.Error()
+		return deliveryPermanentErr, false, err.Error()
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.TelemetrySecret)
 	req.Header.Set("Content-Type", "application/json")
@@ -675,19 +709,25 @@ func (r *MoziaTelemetryRuntime) postCompressedBatch(ctx context.Context, cfg sys
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		return deliveryRetryableErr, err.Error()
+		return deliveryRetryableErr, isSplittableTransportError(err), err.Error()
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return deliveryOK, ""
+		return deliveryOK, false, ""
 	}
 	errMsg := fmt.Sprintf("ingest HTTP %d", resp.StatusCode)
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return deliveryRetryableErr, errMsg
+	switch {
+	case resp.StatusCode == http.StatusRequestEntityTooLarge:
+		return deliveryPermanentErr, true, errMsg
+	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusGatewayTimeout:
+		return deliveryRetryableErr, true, errMsg
+	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return deliveryRetryableErr, false, errMsg
+	default:
+		return deliveryPermanentErr, false, errMsg
 	}
-	return deliveryPermanentErr, errMsg
 }
 
 func (r *MoziaTelemetryRuntime) sleepOrStop(d time.Duration) bool {
@@ -704,24 +744,22 @@ func (r *MoziaTelemetryRuntime) sleepOrStop(d time.Duration) bool {
 	}
 }
 
-func (r *MoziaTelemetryRuntime) sendCompressedWithRetry(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte) (moziaDeliveryStatus, string) {
-	status, errMsg := r.postCompressedBatch(ctx, cfg, gzData)
-	if status != deliveryRetryableErr {
-		return status, errMsg
-	}
+func (r *MoziaTelemetryRuntime) retryCompressedAfterFirstFailure(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte, lastErr string) (moziaDeliveryStatus, bool, string) {
+	errMsg := lastErr
 	for _, backoff := range r.retryBackoffs {
 		if !r.sleepOrStop(backoff) {
-			return deliveryRetryableErr, errMsg
+			return deliveryRetryableErr, false, errMsg
 		}
 		if ctx.Err() != nil {
-			return deliveryRetryableErr, errMsg
+			return deliveryRetryableErr, false, errMsg
 		}
-		status, errMsg = r.postCompressedBatch(ctx, cfg, gzData)
-		if status != deliveryRetryableErr {
-			return status, errMsg
+		status, splittable, retryErr := r.postCompressedBatch(ctx, cfg, gzData)
+		if status != deliveryRetryableErr || splittable {
+			return status, splittable, retryErr
 		}
+		errMsg = retryErr
 	}
-	return deliveryRetryableErr, errMsg
+	return deliveryRetryableErr, false, errMsg
 }
 
 func (r *MoziaTelemetryRuntime) writeToSpool(cfg system_setting.MoziaTelemetrySetting, gzData []byte, eventCount int) bool {
@@ -759,6 +797,17 @@ func (r *MoziaTelemetryRuntime) shipperLoop() {
 	var nextReplayAt time.Time
 
 	for {
+		r.queueMu.RLock()
+		q := r.queue
+		r.queueMu.RUnlock()
+
+		select {
+		case <-r.stopCh:
+			r.drainOnShutdown(q)
+			return
+		default:
+		}
+
 		cfg := r.getSetting()
 		flushInterval := time.Duration(cfg.FlushIntervalMS) * time.Millisecond
 		if flushInterval <= 0 {
@@ -766,13 +815,9 @@ func (r *MoziaTelemetryRuntime) shipperLoop() {
 		}
 		batchSize := cfg.BatchSize
 		if batchSize <= 0 {
-			batchSize = 20
+			batchSize = 5
 		}
 		maxBatchBytes := effectiveMaxBatchBytes(cfg)
-
-		r.queueMu.RLock()
-		q := r.queue
-		r.queueMu.RUnlock()
 
 		spoolActive := cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" && r.spool.HasFiles(cfg.SpoolDir)
 
@@ -892,10 +937,8 @@ func (r *MoziaTelemetryRuntime) drainBatchNonBlocking(q chan *MoziaTelemetryEven
 	return batch
 }
 
-// spoolOrSendBatch sends a live batch (or appends to spool tail when spool is active to preserve
-// strict chronological ordering for session prefix diffing). Returns true if written to spool.
-func (r *MoziaTelemetryRuntime) spoolOrSendBatch(cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent, spoolActive bool) bool {
-	if !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" {
+func (r *MoziaTelemetryRuntime) spoolEvents(cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent) bool {
+	if len(batch) == 0 {
 		return false
 	}
 	gzData, err := compressTelemetryBatch(batch)
@@ -904,15 +947,53 @@ func (r *MoziaTelemetryRuntime) spoolOrSendBatch(cfg system_setting.MoziaTelemet
 		r.recordSendError(err.Error())
 		return false
 	}
+	if r.writeToSpool(cfg, gzData, len(batch)) {
+		return true
+	}
+	r.failedTotal.Add(int64(len(batch)))
+	return false
+}
+
+// spoolOrSendBatch sends a live batch (or appends to spool tail when spool is active to preserve
+// strict chronological ordering for session prefix diffing). Returns true if written to spool.
+func (r *MoziaTelemetryRuntime) spoolOrSendBatch(cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent, spoolActive bool) bool {
+	if !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" || len(batch) == 0 {
+		return false
+	}
 	if spoolActive {
-		if r.writeToSpool(cfg, gzData, len(batch)) {
-			return true
-		}
+		return r.spoolEvents(cfg, batch)
+	}
+	return r.sendLiveBatchAdaptive(context.Background(), cfg, batch)
+}
+
+func (r *MoziaTelemetryRuntime) sendLiveBatchAdaptive(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent) bool {
+	if len(batch) == 0 {
+		return false
+	}
+	gzData, err := compressTelemetryBatch(batch)
+	if err != nil {
 		r.failedTotal.Add(int64(len(batch)))
+		r.recordSendError(err.Error())
 		return false
 	}
 
-	status, errMsg := r.sendCompressedWithRetry(context.Background(), cfg, gzData)
+	status, splittable, errMsg := r.postCompressedBatch(ctx, cfg, gzData)
+	if status == deliveryRetryableErr && (!splittable || len(batch) <= 1) {
+		status, splittable, errMsg = r.retryCompressedAfterFirstFailure(ctx, cfg, gzData, errMsg)
+	}
+
+	if splittable && len(batch) > 1 && status != deliveryOK {
+		mid := len(batch) / 2
+		r.recordSendError("batch split after " + errMsg)
+		leftSpooled := r.sendLiveBatchAdaptive(ctx, cfg, batch[:mid])
+		if leftSpooled {
+			// Preserve strict FIFO ordering: never send right half ahead of spooled left half.
+			_ = r.spoolEvents(cfg, batch[mid:])
+			return true
+		}
+		return r.sendLiveBatchAdaptive(ctx, cfg, batch[mid:])
+	}
+
 	switch status {
 	case deliveryOK:
 		r.sentTotal.Add(int64(len(batch)))
@@ -954,6 +1035,26 @@ func (r *MoziaTelemetryRuntime) spoolOrSendBatch(cfg system_setting.MoziaTelemet
 	}
 }
 
+func (r *MoziaTelemetryRuntime) trySplitSpoolFile(cfg system_setting.MoziaTelemetrySetting, file *moziaSpoolFile, gzData []byte) bool {
+	if file == nil {
+		return false
+	}
+	events, err := decompressTelemetryBatch(gzData)
+	if err != nil || len(events) <= 1 {
+		return false
+	}
+	mid := len(events) / 2
+	leftGz, err := compressTelemetryBatch(events[:mid])
+	if err != nil {
+		return false
+	}
+	rightGz, err := compressTelemetryBatch(events[mid:])
+	if err != nil {
+		return false
+	}
+	return r.spool.ReplaceWithSplit(cfg.SpoolDir, file, leftGz, mid, rightGz, len(events)-mid) == nil
+}
+
 func (r *MoziaTelemetryRuntime) replayOneSpoolFile(cfg system_setting.MoziaTelemetrySetting) (bool, string) {
 	if !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" {
 		return false, ""
@@ -967,7 +1068,7 @@ func (r *MoziaTelemetryRuntime) replayOneSpoolFile(cfg system_setting.MoziaTelem
 		_ = r.spool.Remove(oldest.Path)
 		return true, ""
 	}
-	status, errMsg := r.postCompressedBatch(context.Background(), cfg, gzData)
+	status, splittable, errMsg := r.postCompressedBatch(context.Background(), cfg, gzData)
 	switch status {
 	case deliveryOK:
 		_ = r.spool.Remove(oldest.Path)
@@ -979,11 +1080,19 @@ func (r *MoziaTelemetryRuntime) replayOneSpoolFile(cfg system_setting.MoziaTelem
 		r.metaMu.Unlock()
 		return true, ""
 	case deliveryPermanentErr:
+		if splittable && r.trySplitSpoolFile(cfg, oldest, gzData) {
+			r.recordSendError("spool split after " + errMsg)
+			return true, ""
+		}
 		_ = r.spool.Remove(oldest.Path)
 		r.failedTotal.Add(int64(oldest.EventCount))
 		r.recordSendError("spool poison dropped: " + errMsg)
 		return true, ""
 	default:
+		if splittable && r.trySplitSpoolFile(cfg, oldest, gzData) {
+			r.recordSendError("spool split after " + errMsg)
+			return true, ""
+		}
 		r.recordSendError(errMsg)
 		return false, errMsg
 	}
@@ -1000,7 +1109,7 @@ func (r *MoziaTelemetryRuntime) flushBatchForShutdown(cfg system_setting.MoziaTe
 	}
 	if !spoolActive {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		status, errMsg := r.postCompressedBatch(ctx, cfg, gzData)
+		status, _, errMsg := r.postCompressedBatch(ctx, cfg, gzData)
 		cancel()
 		if status == deliveryOK {
 			r.sentTotal.Add(int64(len(batch)))
@@ -1025,7 +1134,7 @@ func (r *MoziaTelemetryRuntime) drainOnShutdown(q chan *MoziaTelemetryEvent) {
 	cfg := r.getSetting()
 	batchSize := cfg.BatchSize
 	if batchSize <= 0 {
-		batchSize = 20
+		batchSize = 5
 	}
 	maxBatchBytes := effectiveMaxBatchBytes(cfg)
 	spoolActive := cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" && r.spool.HasFiles(cfg.SpoolDir)

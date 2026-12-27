@@ -954,6 +954,274 @@ func TestMoziaTelemetry_ScrubInlineMediaStream_EdgeCases(t *testing.T) {
 	}
 }
 
+func TestMoziaTelemetry_DynamicTimeoutWithoutRestart_AndSettingClamps(t *testing.T) {
+	restore := system_setting.SetMoziaTelemetrySettingForTest(system_setting.MoziaTelemetrySetting{
+		HTTPTimeoutMS: 90000,
+		BatchSize:     0,
+		MaxBatchBytes: 0,
+	})
+	defer restore()
+
+	sanitized := system_setting.GetMoziaTelemetrySetting()
+	if sanitized.HTTPTimeoutMS != 90000 {
+		t.Fatalf("expected HTTPTimeoutMS=90000 (<=120000) preserved, got %d", sanitized.HTTPTimeoutMS)
+	}
+	if sanitized.BatchSize != 5 {
+		t.Fatalf("expected default BatchSize=5, got %d", sanitized.BatchSize)
+	}
+	if sanitized.MaxBatchBytes != 512*1024 {
+		t.Fatalf("expected default MaxBatchBytes=524288, got %d", sanitized.MaxBatchBytes)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(150 * time.Millisecond):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	var timeoutMS atomic.Int32
+	timeoutMS.Store(50) // initially too short for 150ms server
+
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting {
+		return system_setting.MoziaTelemetrySetting{
+			Enabled:         true,
+			IngestURL:       srv.URL + "/v1/gateway/events",
+			TelemetrySecret: "sec",
+			HTTPTimeoutMS:   int(timeoutMS.Load()),
+			QueueSize:       16,
+		}
+	}, nil) // nil client -> uses runtime default http.Client (must not lock Client.Timeout at 50ms)
+
+	gzData, err := compressTelemetryBatch([]*MoziaTelemetryEvent{{TraceID: "t1", SpanID: "s1"}})
+	if err != nil {
+		t.Fatalf("compressTelemetryBatch: %v", err)
+	}
+
+	status1, splittable1, _ := rt.postCompressedBatch(context.Background(), rt.getSetting(), gzData)
+	if status1 != deliveryRetryableErr || !splittable1 {
+		t.Fatalf("expected retryable+splittable timeout at 50ms, got status=%v splittable=%v", status1, splittable1)
+	}
+
+	// Raise timeout dynamically without recreating runtime or http.Client.
+	timeoutMS.Store(1000)
+	status2, splittable2, errMsg2 := rt.postCompressedBatch(context.Background(), rt.getSetting(), gzData)
+	if status2 != deliveryOK || splittable2 || errMsg2 != "" {
+		t.Fatalf("expected deliveryOK after dynamic timeout raise to 1000ms, got status=%v splittable=%v err=%q", status2, splittable2, errMsg2)
+	}
+}
+
+func TestMoziaTelemetry_LiveBatchAdaptiveSplit_PreservesOrderAndAvoidsSpool(t *testing.T) {
+	spoolDir := t.TempDir()
+	var (
+		mu       sync.Mutex
+		received []string
+		maxBatch int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer gz.Close()
+		var payload struct {
+			Events []*MoziaTelemetryEvent `json:"events"`
+		}
+		if err := json.NewDecoder(gz).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Simulate slow cross-border link: batches with >2 events exceed HTTPTimeoutMS.
+		if len(payload.Events) > 2 {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		mu.Lock()
+		if len(payload.Events) > maxBatch {
+			maxBatch = len(payload.Events)
+		}
+		for _, ev := range payload.Events {
+			received = append(received, ev.SpanID)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:         true,
+		IngestURL:       srv.URL,
+		TelemetrySecret: "sec",
+		HTTPTimeoutMS:   80,
+		QueueSize:       32,
+		BatchSize:       10,
+		MaxBatchBytes:   4 << 20,
+		FlushIntervalMS: 50,
+		SpoolEnabled:    true,
+		SpoolDir:        spoolDir,
+		SpoolMaxBytes:   4 << 20,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.retryBackoffs = []time.Duration{5 * time.Millisecond}
+
+	batch := []*MoziaTelemetryEvent{
+		{TraceID: "t1", SpanID: "live_1"},
+		{TraceID: "t2", SpanID: "live_2"},
+		{TraceID: "t3", SpanID: "live_3"},
+		{TraceID: "t4", SpanID: "live_4"},
+		{TraceID: "t5", SpanID: "live_5"},
+	}
+	spooled := rt.spoolOrSendBatch(cfg, batch, false)
+	if spooled {
+		t.Fatalf("expected adaptive split to succeed live without spooling")
+	}
+	mu.Lock()
+	got := append([]string(nil), received...)
+	mu.Unlock()
+	want := []string{"live_1", "live_2", "live_3", "live_4", "live_5"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected strict chronological order %v, got %v", want, got)
+	}
+	if maxBatch > 2 {
+		t.Fatalf("expected accepted batches <= 2, got %d", maxBatch)
+	}
+	st := rt.Stats()
+	if st.SentTotal != 5 || st.SpoolFiles != 0 || st.FailedTotal != 0 {
+		t.Fatalf("unexpected stats after adaptive live split: %+v", st)
+	}
+}
+
+func TestMoziaTelemetry_SpoolHeadAutoSplitsOnTimeoutAnd413_PreservingStrictFIFO(t *testing.T) {
+	spoolDir := t.TempDir()
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer gz.Close()
+		var payload struct {
+			Events []*MoziaTelemetryEvent `json:"events"`
+		}
+		if err := json.NewDecoder(gz).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Reject >2 events with 413, and time out 2-event batches, so recursive splitting down to 1 is exercised.
+		if len(payload.Events) > 2 {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		if len(payload.Events) == 2 {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		mu.Lock()
+		for _, ev := range payload.Events {
+			received = append(received, ev.SpanID)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:         true,
+		IngestURL:       srv.URL,
+		TelemetrySecret: "sec",
+		HTTPTimeoutMS:   80,
+		QueueSize:       32,
+		BatchSize:       5,
+		MaxBatchBytes:   4 << 20,
+		FlushIntervalMS: 50,
+		SpoolEnabled:    true,
+		SpoolDir:        spoolDir,
+		SpoolMaxBytes:   4 << 20,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.replayBaseBackoff = 30 * time.Millisecond
+
+	// Seed two ordered spool files: head has 5 events (s1..s5), tail has 2 events (s6..s7).
+	batch1 := []*MoziaTelemetryEvent{
+		{TraceID: "t1", SpanID: "s1"},
+		{TraceID: "t2", SpanID: "s2"},
+		{TraceID: "t3", SpanID: "s3"},
+		{TraceID: "t4", SpanID: "s4"},
+		{TraceID: "t5", SpanID: "s5"},
+	}
+	batch2 := []*MoziaTelemetryEvent{
+		{TraceID: "t6", SpanID: "s6"},
+		{TraceID: "t7", SpanID: "s7"},
+	}
+	gz1, err := compressTelemetryBatch(batch1)
+	if err != nil {
+		t.Fatalf("compress batch1: %v", err)
+	}
+	gz2, err := compressTelemetryBatch(batch2)
+	if err != nil {
+		t.Fatalf("compress batch2: %v", err)
+	}
+	if !rt.writeToSpool(cfg, gz1, len(batch1)) || !rt.writeToSpool(cfg, gz2, len(batch2)) {
+		t.Fatalf("failed to seed spool files")
+	}
+
+	rt.Start()
+	defer rt.Stop()
+
+	waitFor(t, 5*time.Second, func() bool {
+		st := rt.Stats()
+		return st.SpoolFiles == 0 && st.ReplayedTotal == 7
+	}, "expected recursive spool splits to drain all 7 events")
+
+	mu.Lock()
+	got := append([]string(nil), received...)
+	mu.Unlock()
+	want := []string{"s1", "s2", "s3", "s4", "s5", "s6", "s7"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("expected strict FIFO replay order %v after recursive splits, got %v", want, got)
+	}
+
+	// Single-event spool file receiving HTTP 413 cannot split further and must be dropped as poison.
+	srv413 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	}))
+	defer srv413.Close()
+
+	spoolDir2 := t.TempDir()
+	cfg2 := cfg
+	cfg2.IngestURL = srv413.URL
+	cfg2.SpoolDir = spoolDir2
+	rt2 := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg2 }, nil)
+	gzSingle, _ := compressTelemetryBatch([]*MoziaTelemetryEvent{{TraceID: "tp", SpanID: "poison_1"}})
+	if !rt2.writeToSpool(cfg2, gzSingle, 1) {
+		t.Fatalf("failed to seed single-event spool file")
+	}
+	ok, _ := rt2.replayOneSpoolFile(cfg2)
+	if !ok {
+		t.Fatalf("expected single-event 413 to be dropped cleanly")
+	}
+	st2 := rt2.Stats()
+	if st2.SpoolFiles != 0 || st2.FailedTotal != 1 {
+		t.Fatalf("expected spool empty and failed_total=1 for single-event 413, got %+v", st2)
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

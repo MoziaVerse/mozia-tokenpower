@@ -38,12 +38,12 @@ var (
 		PolicyURL:            "",
 		TelemetrySecret:      "",
 		PolicyRefreshSeconds: 60,
-		HTTPTimeoutMS:        8000,
+		HTTPTimeoutMS:        30000,
 		QueueSize:            256,
 		MaxQueueBytes:        32 * 1024 * 1024, // 32 MiB hard memory ceiling
 		MaxBodyBytes:         196608,           // 192 KiB per payload
-		BatchSize:            20,
-		MaxBatchBytes:        4 * 1024 * 1024, // 4 MiB (< ERP 10 MiB decompressed cap)
+		BatchSize:            5,
+		MaxBatchBytes:        512 * 1024, // 512 KiB uncompressed (~100-180 KiB gzipped; resilient on cross-border links)
 		FlushIntervalMS:      2000,
 		SpoolEnabled:         true,
 		SpoolDir:             "telemetry_spool", // /data/telemetry_spool inside container WORKDIR /data
@@ -152,12 +152,12 @@ func GetMoziaTelemetrySetting() MoziaTelemetrySetting {
 		cp.SpoolDir = "telemetry_spool"
 	}
 	cp.PolicyRefreshSeconds = clampInt(cp.PolicyRefreshSeconds, 60, 10, 3600)
-	cp.HTTPTimeoutMS = clampInt(cp.HTTPTimeoutMS, 8000, 500, 30000)
+	cp.HTTPTimeoutMS = clampInt(cp.HTTPTimeoutMS, 30000, 500, 120000)
 	cp.QueueSize = clampInt(cp.QueueSize, 256, 64, 65536)
 	cp.MaxQueueBytes = clampInt(cp.MaxQueueBytes, 32*1024*1024, 1*1024*1024, 256*1024*1024)
 	cp.MaxBodyBytes = clampInt(cp.MaxBodyBytes, 196608, 4096, 4194304)
-	cp.BatchSize = clampInt(cp.BatchSize, 20, 1, 200)
-	cp.MaxBatchBytes = clampInt(cp.MaxBatchBytes, 4*1024*1024, 131072, 8*1024*1024)
+	cp.BatchSize = clampInt(cp.BatchSize, 5, 1, 200)
+	cp.MaxBatchBytes = clampInt(cp.MaxBatchBytes, 512*1024, 65536, 8*1024*1024)
 	cp.FlushIntervalMS = clampInt(cp.FlushIntervalMS, 2000, 200, 30000)
 	cp.SpoolMaxBytes = clampInt(cp.SpoolMaxBytes, 80*1024*1024, 4*1024*1024, 1024*1024*1024)
 	return cp

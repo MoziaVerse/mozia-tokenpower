@@ -79,7 +79,7 @@ const OPERATIONS_SECTIONS = [
           'mozia_telemetry.policy_refresh_seconds':
             settings['mozia_telemetry.policy_refresh_seconds'] ?? 60,
           'mozia_telemetry.http_timeout_ms':
-            settings['mozia_telemetry.http_timeout_ms'] ?? 8000,
+            settings['mozia_telemetry.http_timeout_ms'] ?? 30000,
           'mozia_telemetry.queue_size':
             settings['mozia_telemetry.queue_size'] ?? 256,
           'mozia_telemetry.max_queue_bytes':
@@ -87,9 +87,9 @@ const OPERATIONS_SECTIONS = [
           'mozia_telemetry.max_body_bytes':
             settings['mozia_telemetry.max_body_bytes'] ?? 196608,
           'mozia_telemetry.batch_size':
-            settings['mozia_telemetry.batch_size'] ?? 20,
+            settings['mozia_telemetry.batch_size'] ?? 5,
           'mozia_telemetry.max_batch_bytes':
-            settings['mozia_telemetry.max_batch_bytes'] ?? 4194304,
+            settings['mozia_telemetry.max_batch_bytes'] ?? 524288,
           'mozia_telemetry.flush_interval_ms':
             settings['mozia_telemetry.flush_interval_ms'] ?? 2000,
           'mozia_telemetry.spool_enabled':

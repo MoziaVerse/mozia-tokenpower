@@ -184,6 +184,67 @@ func (s *moziaDiskSpool) Remove(path string) error {
 	return err
 }
 
+func splitSpoolStem(name string) (string, bool) {
+	if !strings.HasSuffix(name, moziaSpoolFileSuffix) {
+		return "", false
+	}
+	base := strings.TrimSuffix(name, moziaSpoolFileSuffix)
+	lastDash := strings.LastIndexByte(base, '-')
+	if lastDash <= 0 {
+		return "", false
+	}
+	return base[:lastDash], true
+}
+
+// ReplaceWithSplit replaces a single oversized spool file in-place with two smaller sub-batch files
+// using prefix-free binary tree suffixes (.0/.1, .00/.01, ...) so strict FIFO ordering is preserved
+// ahead of all subsequent spool files across arbitrary recursive splits.
+func (s *moziaDiskSpool) ReplaceWithSplit(dir string, original *moziaSpoolFile, leftGz []byte, leftCount int, rightGz []byte, rightCount int) error {
+	if strings.TrimSpace(dir) == "" || original == nil || len(leftGz) == 0 || len(rightGz) == 0 || leftCount <= 0 || rightCount <= 0 {
+		return fmt.Errorf("invalid spool split parameters")
+	}
+	stem, ok := splitSpoolStem(original.Name)
+	if !ok {
+		return fmt.Errorf("unexpected spool filename: %s", original.Name)
+	}
+	var leftStem, rightStem string
+	if strings.ContainsRune(stem, '.') {
+		leftStem = stem + "0"
+		rightStem = stem + "1"
+	} else {
+		leftStem = stem + ".0"
+		rightStem = stem + ".1"
+	}
+	leftName := fmt.Sprintf("%s-%d%s", leftStem, leftCount, moziaSpoolFileSuffix)
+	rightName := fmt.Sprintf("%s-%d%s", rightStem, rightCount, moziaSpoolFileSuffix)
+	if len(leftName) > 200 || len(rightName) > 200 {
+		return fmt.Errorf("spool split depth limit reached")
+	}
+
+	leftPath := filepath.Join(dir, leftName)
+	rightPath := filepath.Join(dir, rightName)
+	leftTmp := filepath.Join(dir, "."+leftName+".tmp")
+	rightTmp := filepath.Join(dir, "."+rightName+".tmp")
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := os.Stat(original.Path); err != nil {
+		return err
+	}
+	if err := writeAtomicFile(leftTmp, leftPath, leftGz); err != nil {
+		return err
+	}
+	if err := writeAtomicFile(rightTmp, rightPath, rightGz); err != nil {
+		_ = os.Remove(leftPath)
+		return err
+	}
+	if err := os.Remove(original.Path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func writeAtomicFile(tmpPath, finalPath string, data []byte) error {
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {

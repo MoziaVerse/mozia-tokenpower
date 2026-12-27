@@ -66,32 +66,37 @@ func setMoziaClientContext(c *gin.Context, mc MoziaClientContext) {
 
 var (
 	moziaProjectTagRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	moziaExtraKeyRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
 	moziaGeminiPathRe = regexp.MustCompile(`/models/([^/:]+):`)
 )
 
-// MoziaClientContext holds the 15 read-only X-Mozia-* headers (plus passively observed native
-// session/subagent hints) extracted before all X-Mozia-* headers are stripped prior to upstream relay.
+// MoziaClientContext holds the read-only X-Mozia-* headers (15 engineering headers, generic
+// cross-department X-Mozia-Scene / X-Mozia-Ref / X-Mozia-Extra-* headers, plus passively observed
+// native session/subagent hints) extracted before all X-Mozia-* headers are stripped prior to upstream relay.
 type MoziaClientContext struct {
-	Repo           string `json:"repo,omitempty"`
-	RepoScope      string `json:"repo_scope,omitempty"`
-	Subdir         string `json:"subdir,omitempty"`
-	Branch         string `json:"branch,omitempty"`
-	Commit         string `json:"commit,omitempty"`
-	Worktree       string `json:"worktree,omitempty"`
-	WorkDir        string `json:"work_dir,omitempty"`
-	Session        string `json:"session,omitempty"`
-	NativeSession  string `json:"native_session,omitempty"`
-	Agent          string `json:"agent,omitempty"`
-	NativeAgent    string `json:"native_agent,omitempty"`
-	Subagent       string `json:"subagent,omitempty"`
-	NativeSubagent string `json:"native_subagent,omitempty"`
-	Caller         string `json:"caller,omitempty"`
-	Via            string `json:"via,omitempty"`
-	Device         string `json:"device,omitempty"`
-	Plugin         string `json:"plugin,omitempty"`
-	ClientTs       int64  `json:"client_ts,omitempty"`
-	URLProjectTag  string `json:"url_project_tag,omitempty"`
-	InternalBypass string `json:"-"`
+	Repo           string            `json:"repo,omitempty"`
+	RepoScope      string            `json:"repo_scope,omitempty"`
+	Subdir         string            `json:"subdir,omitempty"`
+	Branch         string            `json:"branch,omitempty"`
+	Commit         string            `json:"commit,omitempty"`
+	Worktree       string            `json:"worktree,omitempty"`
+	WorkDir        string            `json:"work_dir,omitempty"`
+	Session        string            `json:"session,omitempty"`
+	NativeSession  string            `json:"native_session,omitempty"`
+	Agent          string            `json:"agent,omitempty"`
+	NativeAgent    string            `json:"native_agent,omitempty"`
+	Subagent       string            `json:"subagent,omitempty"`
+	NativeSubagent string            `json:"native_subagent,omitempty"`
+	Caller         string            `json:"caller,omitempty"`
+	Via            string            `json:"via,omitempty"`
+	Device         string            `json:"device,omitempty"`
+	Plugin         string            `json:"plugin,omitempty"`
+	ClientTs       int64             `json:"client_ts,omitempty"`
+	URLProjectTag  string            `json:"url_project_tag,omitempty"`
+	Scene          string            `json:"scene,omitempty"`
+	Ref            string            `json:"ref,omitempty"`
+	Extra          map[string]string `json:"extra,omitempty"`
+	InternalBypass string            `json:"-"`
 }
 
 // MoziaCapturedPart is one normalized streaming output block (text, thinking, tool_use, tool_result, error).
@@ -107,11 +112,12 @@ type MoziaCapturedPart struct {
 
 // MoziaPolicyEntry mirrors a single enabled row from ERP's TokenPower Telemetry Key whitelist.
 type MoziaPolicyEntry struct {
-	KeyID          string `json:"key_id"`
-	Fingerprint    string `json:"fingerprint"`
-	MemberCode     string `json:"member_code"`
-	CaptureLevel   string `json:"capture_level"` // metrics_only | user_prompt | prompt_and_reply
-	DefaultProject string `json:"default_project,omitempty"`
+	KeyID            string `json:"key_id"`
+	Fingerprint      string `json:"fingerprint"`
+	MemberCode       string `json:"member_code"`
+	CaptureLevel     string `json:"capture_level"` // metrics_only | user_prompt | prompt_and_reply
+	DefaultProject   string `json:"default_project,omitempty"`
+	TelemetryProfile string `json:"telemetry_profile,omitempty"`
 }
 
 type moziaPolicySnapshot struct {
@@ -1163,6 +1169,9 @@ func MoziaContextCaptureAndStrip() gin.HandlerFunc {
 			Via:            truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Via")), 64),
 			Device:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Device")), 64),
 			Plugin:         truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Plugin")), 32),
+			Scene:          truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Scene")), 64),
+			Ref:            truncateString(strings.TrimSpace(hdr.Get("X-Mozia-Ref")), 128),
+			Extra:          extractMoziaExtraHeaders(hdr),
 			InternalBypass: strings.TrimSpace(hdr.Get("X-Mozia-Internal-Bypass")),
 		}
 		if rawTs := strings.TrimSpace(hdr.Get("X-Mozia-Client-Ts")); rawTs != "" {
@@ -1195,6 +1204,33 @@ func MoziaContextCaptureAndStrip() gin.HandlerFunc {
 		setMoziaClientContext(c, ctx)
 		c.Next()
 	}
+}
+
+func extractMoziaExtraHeaders(hdr http.Header) map[string]string {
+	const prefix = "x-mozia-extra-"
+	var extra map[string]string
+	for name, vals := range hdr {
+		lower := strings.ToLower(name)
+		if !strings.HasPrefix(lower, prefix) || len(vals) == 0 {
+			continue
+		}
+		key := lower[len(prefix):]
+		if !moziaExtraKeyRe.MatchString(key) {
+			continue
+		}
+		val := truncateString(strings.TrimSpace(vals[0]), 128)
+		if val == "" || strings.Contains(strings.ToLower(val), "sk-") {
+			continue
+		}
+		if extra == nil {
+			extra = make(map[string]string, 4)
+		}
+		if len(extra) >= 12 {
+			break
+		}
+		extra[key] = val
+	}
+	return extra
 }
 
 func stripMoziaHeaders(hdr http.Header) {

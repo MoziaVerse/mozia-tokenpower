@@ -155,6 +155,10 @@ func TestMoziaTelemetry_StripsHeaders_CapturesSSE_AndBatchesGzip(t *testing.T) {
 	req.Header.Set("X-Mozia-Device", "abcdef0123456789abcdef01")
 	req.Header.Set("X-Mozia-Plugin", "0.4.0")
 	req.Header.Set("X-Mozia-Client-Ts", "1766560000000")
+	req.Header.Set("X-Mozia-Scene", "feishu-bot")
+	req.Header.Set("X-Mozia-Ref", "quarterly-review")
+	req.Header.Set("X-Mozia-Extra-Workflow", "approval-assist")
+	req.Header.Set("X-Mozia-Extra-Secret", "sk-shouldNotBeCaptured12345")
 
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
@@ -191,6 +195,15 @@ func TestMoziaTelemetry_StripsHeaders_CapturesSSE_AndBatchesGzip(t *testing.T) {
 	}
 	if ev.Context.Repo != "MoziaVerse/mozia-erp" || ev.Context.URLProjectTag != "mozia-erp" || ev.Context.Subagent != "research" || ev.Context.Branch != "main" {
 		t.Fatalf("unexpected context fields: %+v", ev.Context)
+	}
+	if ev.Context.Scene != "feishu-bot" || ev.Context.Ref != "quarterly-review" {
+		t.Fatalf("expected generic scene/ref headers captured, got scene=%q ref=%q", ev.Context.Scene, ev.Context.Ref)
+	}
+	if ev.Context.Extra["workflow"] != "approval-assist" {
+		t.Fatalf("expected X-Mozia-Extra-Workflow captured, got %+v", ev.Context.Extra)
+	}
+	if _, leaked := ev.Context.Extra["secret"]; leaked {
+		t.Fatalf("expected secret-like extra header to be rejected, got %+v", ev.Context.Extra)
 	}
 	if ev.InputTokens == nil || *ev.InputTokens != 42 || ev.OutputTokens == nil || *ev.OutputTokens != 7 || ev.CachedTokens == nil || *ev.CachedTokens != 10 || ev.ReasoningTokens == nil || *ev.ReasoningTokens != 3 {
 		t.Fatalf("unexpected usage: in=%v out=%v cache=%v reason=%v", ev.InputTokens, ev.OutputTokens, ev.CachedTokens, ev.ReasoningTokens)

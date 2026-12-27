@@ -23,11 +23,12 @@ const STRIPPED_HEADERS = [
   'sec-websocket-protocol',
 ]
 const GEMINI_V1_ACTION = /^\/v1\/models\/.+:[^/]+$/
-const REASONING_MODEL = /^(?:o[134](?:$|[-.])|gpt-[5-9](?:$|[-.])|claude-(?:3[.-]7|(?:opus|sonnet|haiku)-[4-9]|fable|mythos|[4-9])|gemini-(?:2[.-]5|[3-9])|qwen3|grok-[34]|glm-4\.[5-9]|glm-[5-9]|kimi-k[23])|(?:^|[-_/.])(?:reasoner|thinking|r1|r2|qwq)(?:$|[-_/.])/i
+const REASONING_MODEL = /^(?:o[1-4](?:$|[-.])|gpt-[5-9](?:$|[-.])|codex(?:$|[-_.])|claude-(?:3[.-]7|(?:opus|sonnet|haiku)-[4-9]|fable|mythos|[4-9])|gemini-(?:2[.-]5|[3-9])|deepseek(?:$|[-_.])|qwen[3-9](?:$|[-_.])|grok-[34](?:$|[-_.])|glm-4\.[5-9]|glm-[5-9]|kimi-k[2-9]|minimax-m[2-9])|(?:^|[-_/.])(?:reasoner|thinking|r1|r2|qwq)(?:$|[-_/.])/i
 const VIDEO_EXCLUSION = /(?:^|[-_/.])(?:video|t2v|i2v|sora|seedance)(?:$|[-_/.])/i
 const VIDEO_API_MODEL = /(?:^|[-_/.])(?:t2v|i2v|sora|seedance|veo-\d+(?:\.\d+)*|grok-imagine-video|kling-(?:v\d+(?:\.\d+)*|video)|vidu(?:q\d+|-\d+(?:\.\d+)*)|minimax-h3)(?:$|[-_/.])/i
 const IMAGES_API_MODEL = /(?:gpt-image|chatgpt-image|dall-e|imagen|qwen-image|z-image|wanx|wan2(?:\.\d+)?-(?:image|t2i)|seedream|cogview|flux|stable-diffusion|sdxl|kolors|hidream|grok-imagine-image)/i
 const GEMINI_IMAGE_MODEL = /(?:^gemini-.*image|nano[-_ ]?banana)/i
+const DEFAULT_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 function bareModelID(id) {
   const slash = id.lastIndexOf('/')
@@ -36,6 +37,25 @@ function bareModelID(id) {
 
 function isReasoningModel(id) {
   return REASONING_MODEL.test(bareModelID(id))
+}
+
+function reasoningEffortsFor(id) {
+  const bare = bareModelID(id).toLowerCase()
+  if (/^o[1-4](?:$|[-.])/.test(bare)) return ['low', 'medium', 'high']
+  if (/^deepseek(?:$|[-_.])|^glm-|^kimi-k[2-9]|(?:^|[-_/.])(?:reasoner|r1|r2|qwq)(?:$|[-_/.])/.test(bare)) {
+    return ['low', 'high', 'max']
+  }
+  if (/^qwen[3-9](?:$|[-_.])/.test(bare)) return ['low', 'medium', 'xhigh']
+  if (/^gemini-3(?:$|[-_.])/.test(bare)) return ['low', 'high']
+  if (/^gemini-4-(?:neon|hydrogen)(?:$|[-_.])/.test(bare)) return ['low', 'medium', 'high', 'xhigh']
+  if (/^gemini-/.test(bare)) return ['low', 'medium', 'high']
+  if (/^claude-/.test(bare)) return ['low', 'medium', 'high', 'max']
+  if (/^grok-[34](?:$|[-_.])|^minimax-m[2-9](?:$|[-_.])/.test(bare)) return ['low', 'medium', 'high']
+  return DEFAULT_REASONING_EFFORTS
+}
+
+function reasoningVariantsFor(id) {
+  return Object.fromEntries(reasoningEffortsFor(id).map((level) => [level, { reasoningEffort: level }]))
 }
 
 function classifyModel(row) {
@@ -131,16 +151,19 @@ async function availableModels(key, signal) {
     if (!packages.length) continue // e.g. an embeddings-only model is not a chat model
     const [npm, ...also] = packages
     const model = { id, name: id, api: { id, url: BASE, npm }, also }
+    const reasoning = isReasoningModel(id)
+    if (reasoning) {
+      model.capabilities = { reasoning: true }
+      model.variants = reasoningVariantsFor(id)
+    }
     if (kind === 'video') {
       model.capabilities = { output: { text: false, video: true } }
     } else if (kind === 'image') {
       model.capabilities = { output: { text: false, image: true } }
     } else if (kind === 'gemini-image') {
-      model.capabilities = isReasoningModel(id)
+      model.capabilities = reasoning
         ? { reasoning: true, output: { text: true, image: true } }
         : { output: { text: true, image: true } }
-    } else if (isReasoningModel(id)) {
-      model.capabilities = { reasoning: true }
     }
     models[id] = model
   }

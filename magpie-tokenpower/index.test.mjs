@@ -194,6 +194,124 @@ test('external repos, non-git folders, remote callers, and worktrees emit strict
   }
 })
 
+test('fork workflows and multi-remote configs resolve company repos in priority order without leaking external remotes', async () => {
+  clearContextCache()
+  const forkRepo = mkdtempSync(join(tmpdir(), 'MeetAI-fork-'))
+  const forkWt = join(tmpdir(), `MeetAI-fork-wt-${Date.now()}`)
+  const upstreamOnlyRepo = mkdtempSync(join(tmpdir(), 'MeetAI-upstream-only-'))
+  const customRemoteRepo = mkdtempSync(join(tmpdir(), 'MeetAI-custom-remote-'))
+  const dualCompanyRepo = mkdtempSync(join(tmpdir(), 'MeetAI-dual-company-'))
+  const sshPortRepo = mkdtempSync(join(tmpdir(), 'MeetAI-ssh-port-'))
+  const spoofRepo = mkdtempSync(join(tmpdir(), 'MeetAI-spoof-'))
+  const noRemoteRepo = mkdtempSync(join(tmpdir(), 'MeetAI-no-remote-'))
+  try {
+    // 1. Classic fork workflow: origin = personal fork, upstream = company repo (main + linked worktree)
+    execFileSync('git', ['init', '--quiet', '-b', 'codex/feature', forkRepo])
+    execFileSync('git', ['-C', forkRepo, 'config', 'user.email', 'dev@example.com'])
+    execFileSync('git', ['-C', forkRepo, 'config', 'user.name', 'Dev'])
+    execFileSync('git', ['-C', forkRepo, 'remote', 'add', 'origin', 'git@github.com:Dryhten/MeetAI.git'])
+    execFileSync('git', ['-C', forkRepo, 'remote', 'add', 'upstream', 'git@github.com:MoziaVerse/MeetAI.git'])
+    writeFileSync(join(forkRepo, 'README.md'), 'meetai\n')
+    execFileSync('git', ['-C', forkRepo, 'add', '.'])
+    execFileSync('git', ['-C', forkRepo, 'commit', '--quiet', '-m', 'init'])
+    execFileSync('git', ['-C', forkRepo, 'worktree', 'add', '--quiet', '-b', 'wt/fork-branch', forkWt])
+
+    const forkHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(forkRepo),
+    }))
+    assert.equal(forkHeaders.get('x-mozia-repo-scope'), 'company')
+    assert.equal(forkHeaders.get('x-mozia-repo'), 'MoziaVerse/meetai')
+    assert.equal(forkHeaders.get('x-mozia-branch'), 'codex/feature')
+    assert.match(forkHeaders.get('x-mozia-commit'), /^[0-9a-f]{8}$/)
+    assert.equal(forkHeaders.get('x-mozia-worktree'), '0')
+    assert.equal(JSON.stringify([...forkHeaders.entries()]).includes('Dryhten'), false)
+
+    const forkWtHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(forkWt),
+    }))
+    assert.equal(forkWtHeaders.get('x-mozia-repo-scope'), 'company')
+    assert.equal(forkWtHeaders.get('x-mozia-repo'), 'MoziaVerse/meetai')
+    assert.equal(forkWtHeaders.get('x-mozia-branch'), 'wt/fork-branch')
+    assert.equal(forkWtHeaders.get('x-mozia-worktree'), '1')
+
+    // 2. No origin remote at all, only upstream pointing to company repo
+    execFileSync('git', ['init', '--quiet', '-b', 'develop', upstreamOnlyRepo])
+    execFileSync('git', ['-C', upstreamOnlyRepo, 'remote', 'add', 'upstream', 'git@github.com:MoziaVerse/MeetAI.git'])
+    const upOnlyHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(upstreamOnlyRepo),
+    }))
+    assert.equal(upOnlyHeaders.get('x-mozia-repo-scope'), 'company')
+    assert.equal(upOnlyHeaders.get('x-mozia-repo'), 'MoziaVerse/meetai')
+
+    // 3. External origin + custom-named company remote (e.g. mozia.corp)
+    execFileSync('git', ['init', '--quiet', '-b', 'main', customRemoteRepo])
+    execFileSync('git', ['-C', customRemoteRepo, 'remote', 'add', 'origin', 'git@github.com:Dryhten/MeetAI.git'])
+    execFileSync('git', ['-C', customRemoteRepo, 'remote', 'add', 'mozia.corp', 'https://github.com/MoziaVerse/MeetAI.git'])
+    const customHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(customRemoteRepo),
+    }))
+    assert.equal(customHeaders.get('x-mozia-repo-scope'), 'company')
+    assert.equal(customHeaders.get('x-mozia-repo'), 'MoziaVerse/meetai')
+
+    // 4. Priority: when both origin and upstream match company orgs, origin wins
+    execFileSync('git', ['init', '--quiet', '-b', 'main', dualCompanyRepo])
+    execFileSync('git', ['-C', dualCompanyRepo, 'remote', 'add', 'upstream', 'git@github.com:MoziaVerse/OldRepo.git'])
+    execFileSync('git', ['-C', dualCompanyRepo, 'remote', 'add', 'origin', 'git@github.com:MoziaVerse/PrimaryRepo.git'])
+    const dualHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(dualCompanyRepo),
+    }))
+    assert.equal(dualHeaders.get('x-mozia-repo-scope'), 'company')
+    assert.equal(dualHeaders.get('x-mozia-repo'), 'MoziaVerse/primaryrepo')
+
+    // 5. Official GitHub SSH over 443 (ssh.github.com:443) and explicit port 22
+    execFileSync('git', ['init', '--quiet', '-b', 'main', sshPortRepo])
+    execFileSync('git', ['-C', sshPortRepo, 'remote', 'add', 'origin', 'ssh://git@ssh.github.com:443/MoziaVerse/MeetAI.git'])
+    const ssh443Headers = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(sshPortRepo),
+    }))
+    assert.equal(ssh443Headers.get('x-mozia-repo-scope'), 'company')
+    assert.equal(ssh443Headers.get('x-mozia-repo'), 'MoziaVerse/meetai')
+
+    clearContextCache()
+    execFileSync('git', ['-C', sshPortRepo, 'remote', 'set-url', 'origin', 'ssh://git@github.com:22/MoziaVerse/MeetAI.git'])
+    const ssh22Headers = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(sshPortRepo),
+    }))
+    assert.equal(ssh22Headers.get('x-mozia-repo-scope'), 'company')
+    assert.equal(ssh22Headers.get('x-mozia-repo'), 'MoziaVerse/meetai')
+
+    // 6. Non-GitHub host spoofing and multi-external remotes stay strictly external
+    execFileSync('git', ['init', '--quiet', '-b', 'secret', spoofRepo])
+    execFileSync('git', ['-C', spoofRepo, 'remote', 'add', 'origin', 'https://evil-github.com/MoziaVerse/MeetAI.git'])
+    execFileSync('git', ['-C', spoofRepo, 'remote', 'add', 'upstream', 'git@evil-github.com:MoziaVerse/MeetAI.git'])
+    execFileSync('git', ['-C', spoofRepo, 'remote', 'add', 'other', 'git@github.com:OtherOrg/PrivateRepo.git'])
+    const spoofHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(spoofRepo),
+    }))
+    assert.equal(spoofHeaders.get('x-mozia-repo-scope'), 'external')
+    assert.equal(spoofHeaders.has('x-mozia-repo'), false)
+    assert.equal(spoofHeaders.has('x-mozia-branch'), false)
+    assert.equal(spoofHeaders.has('x-mozia-work-dir'), false)
+
+    // 7. Git repo with zero remotes stays external
+    execFileSync('git', ['init', '--quiet', '-b', 'local-only', noRemoteRepo])
+    const noRemoteHeaders = await buildMoziaHeaders(new Headers({
+      'x-magpie-work-dir': encodeURIComponent(noRemoteRepo),
+    }))
+    assert.equal(noRemoteHeaders.get('x-mozia-repo-scope'), 'external')
+    assert.equal(noRemoteHeaders.has('x-mozia-repo'), false)
+  } finally {
+    rmSync(forkWt, { recursive: true, force: true })
+    rmSync(forkRepo, { recursive: true, force: true })
+    rmSync(upstreamOnlyRepo, { recursive: true, force: true })
+    rmSync(customRemoteRepo, { recursive: true, force: true })
+    rmSync(dualCompanyRepo, { recursive: true, force: true })
+    rmSync(sshPortRepo, { recursive: true, force: true })
+    rmSync(spoofRepo, { recursive: true, force: true })
+    rmSync(noRemoteRepo, { recursive: true, force: true })
+  }
+})
+
 test('registration and sign-in validate relay keys, catch failures cleanly, and label accounts', async () => {
   const { config, auth, provider } = await plugin()
   const cfg = { provider: { existing: { name: 'Existing' } } }
@@ -307,6 +425,31 @@ test('model lists follow advertised protocols, narrow Sub2API wildcards, and mar
     const second = await provider.models({}, { auth: account(otherKey) })
     assert.deepEqual(Object.keys(second), ['private-to-B'])
     assert.equal(second['private-to-B'].api.npm, '@ai-sdk/openai-compatible')
+  })
+})
+
+test('model lists expose reasoning variants for custom and newly named reasoning models', async () => {
+  const { provider } = await plugin()
+  const variants = (levels) => Object.fromEntries(levels.map((level) => [level, { reasoningEffort: level }]))
+  await withMockFetch(async () => Response.json({
+    success: true,
+    data: [
+      { id: 'gpt-6-astra', supported_endpoint_types: ['openai-response'] },
+      { id: 'deepseek-v4.1-flash-1214', supported_endpoint_types: ['openai'] },
+      { id: 'codex-auto-review', supported_endpoint_types: ['openai-response'] },
+      { id: 'glm-5', supported_endpoint_types: ['openai'] },
+      { id: 'qwen3-coder-plus', supported_endpoint_types: ['openai'] },
+      { id: 'gpt-4o', supported_endpoint_types: ['openai'] },
+    ],
+  }), async () => {
+    const models = await provider.models({}, { auth: account(key) })
+
+    assert.deepEqual(models['gpt-6-astra'].variants, variants(['low', 'medium', 'high', 'xhigh', 'max']))
+    assert.deepEqual(models['deepseek-v4.1-flash-1214'].variants, variants(['low', 'high', 'max']))
+    assert.deepEqual(models['codex-auto-review'].variants, variants(['low', 'medium', 'high', 'xhigh', 'max']))
+    assert.deepEqual(models['glm-5'].variants, variants(['low', 'high', 'max']))
+    assert.deepEqual(models['qwen3-coder-plus'].variants, variants(['low', 'medium', 'xhigh']))
+    assert.equal(models['gpt-4o'].variants, undefined)
   })
 })
 

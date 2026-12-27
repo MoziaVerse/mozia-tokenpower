@@ -5,13 +5,13 @@ import { arch, homedir, hostname, platform } from 'node:os'
 import { basename, isAbsolute, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
-export const PLUGIN_VERSION = '0.5.2'
+export const PLUGIN_VERSION = '0.5.3'
 
 const git = promisify(execFile)
 const GIT_CACHE_TTL_MS = 8_000
 const GIT_CACHE_MAX = 64
 const GIT_TIMEOUT_MS = 600
-const GITHUB_REMOTE = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/(?:[^/]+@)?github\.com\/)([\w.-]{1,64})\/([\w.-]{1,100}?)(?:\.git)?\/?$/i
+const GITHUB_REMOTE = /^(?:git@(?:ssh\.)?github\.com:|ssh:\/\/git@(?:ssh\.)?github\.com(?::\d{1,5})?\/|https:\/\/(?:[^/]+@)?github\.com\/)([\w.-]{1,64})\/([\w.-]{1,100}?)(?:\.git)?\/?$/i
 const SAFE_TOKEN = /^[\w.-]{1,64}$/
 const SAFE_SUBAGENT = /^[\w./:-]{1,64}$/
 const SAFE_BRANCH = /^[\w./-]{1,96}$/
@@ -91,7 +91,7 @@ function gitOptions(cwd) {
   return {
     cwd,
     timeout: GIT_TIMEOUT_MS,
-    maxBuffer: 8192,
+    maxBuffer: 16384,
     windowsHide: true,
     env: {
       PATH: process.env.PATH,
@@ -99,6 +99,53 @@ function gitOptions(cwd) {
       GIT_CONFIG_GLOBAL: '/dev/null',
     },
   }
+}
+
+function parseLocalRemotes(rawNullOutput) {
+  if (!rawNullOutput) return []
+  const entries = []
+  for (const record of rawNullOutput.split('\0')) {
+    if (!record) continue
+    const sep = record.indexOf('\n')
+    if (sep <= 0) continue
+    const key = record.slice(0, sep)
+    const url = record.slice(sep + 1).trim()
+    if (!key.startsWith('remote.') || !key.endsWith('.url') || !url) continue
+    const name = key.slice('remote.'.length, -'.url'.length)
+    if (!name) continue
+    entries.push({ name, url })
+  }
+  return entries
+}
+
+function remotePriority(name) {
+  if (name === 'origin') return 0
+  if (name === 'upstream') return 1
+  const low = name.toLowerCase()
+  if (low === 'origin') return 2
+  if (low === 'upstream') return 3
+  return 4
+}
+
+function resolveCompanyRepo(rawRemotes, orgMap) {
+  const entries = parseLocalRemotes(rawRemotes)
+  if (!entries.length) return ''
+  entries.sort((a, b) => {
+    const diff = remotePriority(a.name) - remotePriority(b.name)
+    if (diff !== 0) return diff
+    if (a.name < b.name) return -1
+    if (a.name > b.name) return 1
+    return 0
+  })
+  for (const { url } of entries) {
+    const match = url.match(GITHUB_REMOTE)
+    if (!match) continue
+    const canonicalOrg = orgMap.get(match[1].toLowerCase())
+    if (canonicalOrg) {
+      return `${canonicalOrg}/${match[2].toLowerCase()}`
+    }
+  }
+  return ''
 }
 
 async function inspectGitDir(directory, orgMap) {
@@ -111,7 +158,7 @@ async function inspectGitDir(directory, orgMap) {
   let info = { scope: 'none' }
   try {
     const opts = gitOptions(directory)
-    const [metaRes, commitRes, remoteRes] = await Promise.all([
+    const [metaRes, commitRes, remotesRes] = await Promise.all([
       git('git', [
         'rev-parse',
         '--show-prefix',
@@ -129,7 +176,7 @@ async function inspectGitDir(directory, orgMap) {
         return { unborn: true, stdout: basic.stdout }
       }),
       git('git', ['rev-parse', '--short=8', 'HEAD'], opts).catch(() => ({ stdout: '' })),
-      git('git', ['config', '--local', '--no-includes', '--get', 'remote.origin.url'], opts)
+      git('git', ['config', '--local', '--no-includes', '-z', '--get-regexp', '^remote\\..+\\.url$'], opts)
         .catch(() => ({ stdout: '' })),
     ])
 
@@ -140,8 +187,6 @@ async function inspectGitDir(directory, orgMap) {
     const branch = metaRes.unborn ? '' : (lines[3] ?? '')
     const commit = (commitRes.stdout ?? '').trim()
 
-    const remoteUrl = (remoteRes.stdout ?? '').trim()
-    const match = remoteUrl.match(GITHUB_REMOTE)
     const canonicalPath = (base, p) => {
       const full = resolve(base, p)
       try { return realpathSync(full) } catch { return full }
@@ -150,9 +195,8 @@ async function inspectGitDir(directory, orgMap) {
       ? (canonicalPath(directory, gitDir) !== canonicalPath(directory, commonDir) ? '1' : '0')
       : '0'
 
-    const canonicalOrg = match ? orgMap.get(match[1].toLowerCase()) : ''
-    if (canonicalOrg) {
-      const repoSlug = `${canonicalOrg}/${match[2].toLowerCase()}`
+    const repoSlug = resolveCompanyRepo(remotesRes.stdout ?? '', orgMap)
+    if (repoSlug) {
       const cleanSubdir = prefix.replace(/^\/+|\/+$/g, '')
       info = {
         scope: 'company',

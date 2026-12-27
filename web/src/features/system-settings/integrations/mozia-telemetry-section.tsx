@@ -367,11 +367,14 @@ export function MoziaTelemetrySection({
                   <FormLabel>ERP 事件接收地址</FormLabel>
                   <FormControl>
                     <Input
-                      placeholder='http://127.0.0.1:4318/v1/gateway/events'
+                      placeholder='https://hk.tokenpower.link/_mozia/telemetry/v1/gateway/events,https://erp.mzsjai.com/_mozia/telemetry/v1/gateway/events'
                       disabled={!enabled}
                       {...field}
                     />
                   </FormControl>
+                  <FormDescription>
+                    支持逗号分隔多个地址，按顺序优先尝试并在异常时自动回退（故障节点冷却 60 秒）。
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}
@@ -384,11 +387,14 @@ export function MoziaTelemetrySection({
                   <FormLabel>ERP 白名单拉取地址</FormLabel>
                   <FormControl>
                     <Input
-                      placeholder='http://127.0.0.1:4318/v1/gateway/policy'
+                      placeholder='https://hk.tokenpower.link/_mozia/telemetry/v1/gateway/policy,https://erp.mzsjai.com/_mozia/telemetry/v1/gateway/policy'
                       disabled={!enabled}
                       {...field}
                     />
                   </FormControl>
+                  <FormDescription>
+                    支持逗号分隔多个地址，按顺序优先拉取并在异常时自动回退。
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}

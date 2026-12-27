@@ -34,9 +34,11 @@ import (
 type moziaReqCtxKey struct{}
 
 const (
-	moziaBypassSkewSec      = int64(300)
-	moziaMaxRawReadBytes    = 16 << 20  // 16 MiB post-scrub request body ceiling in telemetry capture
-	moziaMaxStreamScanBytes = 128 << 20 // 128 MiB raw streaming scan ceiling while stripping base64 media
+	moziaBypassSkewSec           = int64(300)
+	moziaMaxRawReadBytes         = 16 << 20  // 16 MiB post-scrub request body ceiling in telemetry capture
+	moziaMaxStreamScanBytes      = 128 << 20 // 128 MiB raw streaming scan ceiling while stripping base64 media
+	moziaEndpointCooldownDefault = 60 * time.Second
+	moziaPrimaryAttemptMaxWait   = 15 * time.Second
 )
 
 // Native client session headers matching Magpie's battle-tested sessionHeaders list.
@@ -212,6 +214,10 @@ type MoziaTelemetryRuntime struct {
 	replayBaseBackoff time.Duration
 	policyFailSince   atomic.Int64
 
+	endpointMu          sync.Mutex
+	endpointFailedUntil map[string]time.Time
+	endpointCooldown    time.Duration
+
 	enqueuedTotal     atomic.Int64
 	sentTotal         atomic.Int64
 	droppedTotal      atomic.Int64
@@ -273,10 +279,12 @@ func NewMoziaTelemetryRuntime(getSetting func() system_setting.MoziaTelemetrySet
 		queue:             make(chan *MoziaTelemetryEvent, qSize),
 		stopCh:            make(chan struct{}),
 		shipperDone:       make(chan struct{}),
-		spool:             newMoziaDiskSpool(),
-		alerter:           newMoziaAlertDeduper(15 * time.Minute),
-		retryBackoffs:     []time.Duration{500 * time.Millisecond, 2 * time.Second, 5 * time.Second},
-		replayBaseBackoff: 10 * time.Second,
+		spool:               newMoziaDiskSpool(),
+		alerter:             newMoziaAlertDeduper(15 * time.Minute),
+		retryBackoffs:       []time.Duration{500 * time.Millisecond, 2 * time.Second, 5 * time.Second},
+		replayBaseBackoff:   10 * time.Second,
+		endpointFailedUntil: make(map[string]time.Time),
+		endpointCooldown:    moziaEndpointCooldownDefault,
 	}
 	initial := map[string]MoziaPolicyEntry{}
 	if cfg.SpoolEnabled && strings.TrimSpace(cfg.SpoolDir) != "" {
@@ -413,48 +421,153 @@ func VerifyMoziaInternalBypass(headerVal, secret string, now time.Time) bool {
 	return hmac.Equal(sigBytes, mac.Sum(nil))
 }
 
-// SyncPolicyOnce fetches the active whitelist from Mozia ERP and atomically swaps the cache.
-// On network/ERP failure, the previous cache snapshot is preserved intact.
-func (r *MoziaTelemetryRuntime) SyncPolicyOnce(ctx context.Context) error {
-	cfg := r.getSetting()
-	if !cfg.Enabled || cfg.PolicyURL == "" || cfg.TelemetrySecret == "" {
+func parseTelemetryEndpointURLs(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, effectiveHTTPTimeout(cfg))
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		u := strings.TrimSpace(part)
+		if u == "" {
+			continue
+		}
+		lower := strings.ToLower(u)
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out
+}
+
+func (r *MoziaTelemetryRuntime) orderedEndpoints(raw string) []string {
+	endpoints := parseTelemetryEndpointURLs(raw)
+	if len(endpoints) <= 1 {
+		return endpoints
+	}
+	now := time.Now()
+	healthy := make([]string, 0, len(endpoints))
+	cooling := make([]string, 0, len(endpoints))
+
+	r.endpointMu.Lock()
+	for _, ep := range endpoints {
+		until, ok := r.endpointFailedUntil[ep]
+		if ok && until.After(now) {
+			cooling = append(cooling, ep)
+		} else {
+			if ok {
+				delete(r.endpointFailedUntil, ep)
+			}
+			healthy = append(healthy, ep)
+		}
+	}
+	r.endpointMu.Unlock()
+	return append(healthy, cooling...)
+}
+
+func (r *MoziaTelemetryRuntime) markEndpointFailed(endpoint string) {
+	cooldown := r.endpointCooldown
+	if cooldown <= 0 {
+		cooldown = moziaEndpointCooldownDefault
+	}
+	r.endpointMu.Lock()
+	if r.endpointFailedUntil == nil {
+		r.endpointFailedUntil = make(map[string]time.Time)
+	}
+	r.endpointFailedUntil[endpoint] = time.Now().Add(cooldown)
+	r.endpointMu.Unlock()
+}
+
+func (r *MoziaTelemetryRuntime) markEndpointHealthy(endpoint string) {
+	r.endpointMu.Lock()
+	delete(r.endpointFailedUntil, endpoint)
+	r.endpointMu.Unlock()
+}
+
+func attemptHTTPTimeout(cfg system_setting.MoziaTelemetrySetting, isLast bool) time.Duration {
+	d := effectiveHTTPTimeout(cfg)
+	if !isLast && d > moziaPrimaryAttemptMaxWait {
+		return moziaPrimaryAttemptMaxWait
+	}
+	return d
+}
+
+func (r *MoziaTelemetryRuntime) fetchPolicyFromEndpoint(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, endpoint string, isLast bool) ([]MoziaPolicyEntry, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, attemptHTTPTimeout(cfg, isLast))
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cfg.PolicyURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		r.recordPolicyError(err.Error())
-		return err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.TelemetrySecret)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		r.recordPolicyError(err.Error())
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		errMsg := fmt.Sprintf("policy sync HTTP %d", resp.StatusCode)
-		r.recordPolicyError(errMsg)
-		return fmt.Errorf("%s", errMsg)
+		return nil, fmt.Errorf("policy sync HTTP %d", resp.StatusCode)
 	}
 
 	var payload struct {
 		Keys []MoziaPolicyEntry `json:"keys"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
-		r.recordPolicyError(err.Error())
-		return err
+		return nil, err
+	}
+	return payload.Keys, nil
+}
+
+// SyncPolicyOnce fetches the active whitelist from Mozia ERP and atomically swaps the cache.
+// Supports comma-separated priority URLs with automatic failover and cooldown.
+// On network/ERP failure across all endpoints, the previous cache snapshot is preserved intact.
+func (r *MoziaTelemetryRuntime) SyncPolicyOnce(ctx context.Context) error {
+	cfg := r.getSetting()
+	endpoints := r.orderedEndpoints(cfg.PolicyURL)
+	if !cfg.Enabled || len(endpoints) == 0 || cfg.TelemetrySecret == "" {
+		return nil
 	}
 
-	next := make(map[string]MoziaPolicyEntry, len(payload.Keys))
-	normalized := make([]MoziaPolicyEntry, 0, len(payload.Keys))
-	for _, entry := range payload.Keys {
+	var (
+		keys    []MoziaPolicyEntry
+		lastErr error
+	)
+	for i, endpoint := range endpoints {
+		isLast := i == len(endpoints)-1
+		fetched, err := r.fetchPolicyFromEndpoint(ctx, cfg, endpoint, isLast)
+		if err == nil {
+			r.markEndpointHealthy(endpoint)
+			keys = fetched
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			r.recordPolicyError(err.Error())
+			return err
+		}
+		if len(endpoints) > 1 {
+			r.markEndpointFailed(endpoint)
+		}
+	}
+	if lastErr != nil {
+		r.recordPolicyError(lastErr.Error())
+		return lastErr
+	}
+
+	next := make(map[string]MoziaPolicyEntry, len(keys))
+	normalized := make([]MoziaPolicyEntry, 0, len(keys))
+	for _, entry := range keys {
 		if entry.Fingerprint != "" {
 			if entry.CaptureLevel == "" {
 				entry.CaptureLevel = "prompt_and_reply"
@@ -695,13 +808,13 @@ func isSplittableTransportError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func (r *MoziaTelemetryRuntime) postCompressedBatch(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte) (moziaDeliveryStatus, bool, string) {
-	reqCtx, cancel := context.WithTimeout(ctx, effectiveHTTPTimeout(cfg))
+func (r *MoziaTelemetryRuntime) postCompressedBatchToEndpoint(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, endpoint string, gzData []byte, isLast bool) (moziaDeliveryStatus, bool, bool, string) {
+	reqCtx, cancel := context.WithTimeout(ctx, attemptHTTPTimeout(cfg, isLast))
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.IngestURL, bytes.NewReader(gzData))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(gzData))
 	if err != nil {
-		return deliveryPermanentErr, false, err.Error()
+		return deliveryPermanentErr, false, true, err.Error()
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.TelemetrySecret)
 	req.Header.Set("Content-Type", "application/json")
@@ -709,25 +822,58 @@ func (r *MoziaTelemetryRuntime) postCompressedBatch(ctx context.Context, cfg sys
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		return deliveryRetryableErr, isSplittableTransportError(err), err.Error()
+		return deliveryRetryableErr, isSplittableTransportError(err), true, err.Error()
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return deliveryOK, false, ""
+		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+			return deliveryRetryableErr, false, true, "ingest unexpected text/html response"
+		}
+		return deliveryOK, false, false, ""
 	}
 	errMsg := fmt.Sprintf("ingest HTTP %d", resp.StatusCode)
 	switch {
 	case resp.StatusCode == http.StatusRequestEntityTooLarge:
-		return deliveryPermanentErr, true, errMsg
+		return deliveryPermanentErr, true, true, errMsg
 	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusGatewayTimeout:
-		return deliveryRetryableErr, true, errMsg
+		return deliveryRetryableErr, true, true, errMsg
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-		return deliveryRetryableErr, false, errMsg
+		return deliveryRetryableErr, false, true, errMsg
+	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
+		// If a proxy relay misroutes or rejects by IP allowlist, allow failing over to the direct fallback URL.
+		return deliveryPermanentErr, false, true, errMsg
 	default:
-		return deliveryPermanentErr, false, errMsg
+		return deliveryPermanentErr, false, false, errMsg
 	}
+}
+
+func (r *MoziaTelemetryRuntime) postCompressedBatch(ctx context.Context, cfg system_setting.MoziaTelemetrySetting, gzData []byte) (moziaDeliveryStatus, bool, string) {
+	endpoints := r.orderedEndpoints(cfg.IngestURL)
+	if len(endpoints) == 0 {
+		return deliveryPermanentErr, false, "ingest_url not configured"
+	}
+
+	var (
+		lastStatus     moziaDeliveryStatus = deliveryRetryableErr
+		lastSplittable bool
+		lastErrMsg     string
+	)
+	for i, endpoint := range endpoints {
+		isLast := i == len(endpoints)-1
+		status, splittable, canFailover, errMsg := r.postCompressedBatchToEndpoint(ctx, cfg, endpoint, gzData, isLast)
+		if status == deliveryOK {
+			r.markEndpointHealthy(endpoint)
+			return deliveryOK, false, ""
+		}
+		lastStatus, lastSplittable, lastErrMsg = status, splittable, errMsg
+		if ctx.Err() != nil || isLast || !canFailover {
+			return status, splittable, errMsg
+		}
+		r.markEndpointFailed(endpoint)
+	}
+	return lastStatus, lastSplittable, lastErrMsg
 }
 
 func (r *MoziaTelemetryRuntime) sleepOrStop(d time.Duration) bool {
@@ -957,7 +1103,7 @@ func (r *MoziaTelemetryRuntime) spoolEvents(cfg system_setting.MoziaTelemetrySet
 // spoolOrSendBatch sends a live batch (or appends to spool tail when spool is active to preserve
 // strict chronological ordering for session prefix diffing). Returns true if written to spool.
 func (r *MoziaTelemetryRuntime) spoolOrSendBatch(cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent, spoolActive bool) bool {
-	if !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" || len(batch) == 0 {
+	if !cfg.Enabled || len(parseTelemetryEndpointURLs(cfg.IngestURL)) == 0 || cfg.TelemetrySecret == "" || len(batch) == 0 {
 		return false
 	}
 	if spoolActive {
@@ -1056,7 +1202,7 @@ func (r *MoziaTelemetryRuntime) trySplitSpoolFile(cfg system_setting.MoziaTeleme
 }
 
 func (r *MoziaTelemetryRuntime) replayOneSpoolFile(cfg system_setting.MoziaTelemetrySetting) (bool, string) {
-	if !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" {
+	if !cfg.Enabled || len(parseTelemetryEndpointURLs(cfg.IngestURL)) == 0 || cfg.TelemetrySecret == "" {
 		return false, ""
 	}
 	oldest, _, _, err := r.spool.PeekOldest(cfg.SpoolDir)
@@ -1099,7 +1245,7 @@ func (r *MoziaTelemetryRuntime) replayOneSpoolFile(cfg system_setting.MoziaTelem
 }
 
 func (r *MoziaTelemetryRuntime) flushBatchForShutdown(cfg system_setting.MoziaTelemetrySetting, batch []*MoziaTelemetryEvent, spoolActive bool) {
-	if len(batch) == 0 || !cfg.Enabled || cfg.IngestURL == "" || cfg.TelemetrySecret == "" {
+	if len(batch) == 0 || !cfg.Enabled || len(parseTelemetryEndpointURLs(cfg.IngestURL)) == 0 || cfg.TelemetrySecret == "" {
 		return
 	}
 	gzData, err := compressTelemetryBatch(batch)
@@ -1183,8 +1329,8 @@ func (r *MoziaTelemetryRuntime) Stats() MoziaTelemetryStats {
 
 	return MoziaTelemetryStats{
 		Enabled:             cfg.Enabled,
-		IngestURLConfigured: cfg.IngestURL != "",
-		PolicyURLConfigured: cfg.PolicyURL != "",
+		IngestURLConfigured: len(parseTelemetryEndpointURLs(cfg.IngestURL)) > 0,
+		PolicyURLConfigured: len(parseTelemetryEndpointURLs(cfg.PolicyURL)) > 0,
 		SecretConfigured:    cfg.TelemetrySecret != "",
 		QueueDepth:          qLen,
 		QueueCapacity:       qCap,

@@ -1222,6 +1222,166 @@ func TestMoziaTelemetry_SpoolHeadAutoSplitsOnTimeoutAnd413_PreservingStrictFIFO(
 	}
 }
 
+func TestMoziaTelemetryMultiEndpointFailoverAndCooldown(t *testing.T) {
+	var primaryIngestHits, fallbackIngestHits atomic.Int32
+	var primaryPolicyHits, fallbackPolicyHits atomic.Int32
+	var primaryDown atomic.Bool
+	primaryDown.Store(true)
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/events":
+			primaryIngestHits.Add(1)
+			if primaryDown.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/policy":
+			primaryPolicyHits.Add(1)
+			if primaryDown.Load() {
+				// Simulate proxy misrouting returning SPA HTML instead of JSON.
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<!doctype html><html></html>`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"keys":[{"fingerprint":"fp_primary","member_code":"alice"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer primarySrv.Close()
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/events":
+			fallbackIngestHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/policy":
+			fallbackPolicyHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"keys":[{"fingerprint":"fp_fallback","member_code":"bob"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fallbackSrv.Close()
+
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:         true,
+		IngestURL:       primarySrv.URL + "/events, " + fallbackSrv.URL + "/events",
+		PolicyURL:       primarySrv.URL + "/policy, " + fallbackSrv.URL + "/policy",
+		TelemetrySecret: "test-secret",
+		HTTPTimeoutMS:   2000,
+		SpoolEnabled:    true,
+		SpoolDir:        t.TempDir(),
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.endpointCooldown = 80 * time.Millisecond
+
+	// 1. Policy sync: primary returns HTML -> immediately fails over to fallback JSON.
+	if err := rt.SyncPolicyOnce(context.Background()); err != nil {
+		t.Fatalf("SyncPolicyOnce failed despite healthy fallback: %v", err)
+	}
+	if primaryPolicyHits.Load() != 1 || fallbackPolicyHits.Load() != 1 {
+		t.Fatalf("expected 1 primary + 1 fallback policy hit, got primary=%d fallback=%d", primaryPolicyHits.Load(), fallbackPolicyHits.Load())
+	}
+	if _, ok := rt.lookupPolicy("fp_fallback"); !ok {
+		t.Fatalf("expected fallback policy entry fp_fallback to be loaded")
+	}
+
+	// 2. Policy sync during cooldown skips primary and hits fallback directly.
+	if err := rt.SyncPolicyOnce(context.Background()); err != nil {
+		t.Fatalf("second SyncPolicyOnce failed: %v", err)
+	}
+	if primaryPolicyHits.Load() != 1 || fallbackPolicyHits.Load() != 2 {
+		t.Fatalf("expected cooldown to skip primary policy endpoint, got primary=%d fallback=%d", primaryPolicyHits.Load(), fallbackPolicyHits.Load())
+	}
+
+	// 3. Event ingest: primary 502 -> fails over to fallback, then cooldown skips primary.
+	gzBatch, err := compressTelemetryBatch([]*MoziaTelemetryEvent{{TraceID: "t1", SpanID: "s1"}})
+	if err != nil {
+		t.Fatalf("compress batch failed: %v", err)
+	}
+	status, _, errMsg := rt.postCompressedBatch(context.Background(), cfg, gzBatch)
+	if status != deliveryOK || errMsg != "" {
+		t.Fatalf("expected ingest failover deliveryOK, got status=%v err=%q", status, errMsg)
+	}
+	if primaryIngestHits.Load() != 1 || fallbackIngestHits.Load() != 1 {
+		t.Fatalf("expected 1 primary + 1 fallback ingest hit, got primary=%d fallback=%d", primaryIngestHits.Load(), fallbackIngestHits.Load())
+	}
+
+	status, _, errMsg = rt.postCompressedBatch(context.Background(), cfg, gzBatch)
+	if status != deliveryOK || errMsg != "" {
+		t.Fatalf("expected cooldown ingest deliveryOK, got status=%v err=%q", status, errMsg)
+	}
+	if primaryIngestHits.Load() != 1 || fallbackIngestHits.Load() != 2 {
+		t.Fatalf("expected cooldown to skip primary ingest endpoint, got primary=%d fallback=%d", primaryIngestHits.Load(), fallbackIngestHits.Load())
+	}
+
+	// 4. After primary recovers and cooldown expires, traffic returns to primary automatically.
+	primaryDown.Store(false)
+	time.Sleep(100 * time.Millisecond)
+
+	if err := rt.SyncPolicyOnce(context.Background()); err != nil {
+		t.Fatalf("recovered SyncPolicyOnce failed: %v", err)
+	}
+	if _, ok := rt.lookupPolicy("fp_primary"); !ok {
+		t.Fatalf("expected recovered primary policy entry fp_primary")
+	}
+	status, _, errMsg = rt.postCompressedBatch(context.Background(), cfg, gzBatch)
+	if status != deliveryOK || errMsg != "" {
+		t.Fatalf("expected recovered primary ingest deliveryOK, got status=%v err=%q", status, errMsg)
+	}
+	if primaryIngestHits.Load() != 2 || fallbackIngestHits.Load() != 2 {
+		t.Fatalf("expected recovered primary ingest hit without touching fallback, got primary=%d fallback=%d", primaryIngestHits.Load(), fallbackIngestHits.Load())
+	}
+
+	// 5. Primary returning HTML 200 on ingest also fails over instead of silently dropping events.
+	htmlPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html>not erp</html>`))
+	}))
+	defer htmlPrimary.Close()
+
+	cfgHTML := cfg
+	cfgHTML.IngestURL = htmlPrimary.URL + "/events," + fallbackSrv.URL + "/events"
+	rtHTML := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfgHTML }, nil)
+	beforeFallback := fallbackIngestHits.Load()
+	status, _, errMsg = rtHTML.postCompressedBatch(context.Background(), cfgHTML, gzBatch)
+	if status != deliveryOK || errMsg != "" {
+		t.Fatalf("expected HTML 200 primary to fail over cleanly, got status=%v err=%q", status, errMsg)
+	}
+	if fallbackIngestHits.Load() != beforeFallback+1 {
+		t.Fatalf("expected fallback to receive event after HTML 200 from primary")
+	}
+
+	// 6. Unauthorized 401 does NOT fail over (shared secret mismatch).
+	unauthPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer unauthPrimary.Close()
+
+	cfg401 := cfg
+	cfg401.IngestURL = unauthPrimary.URL + "/events," + fallbackSrv.URL + "/events"
+	rt401 := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg401 }, nil)
+	beforeFallback = fallbackIngestHits.Load()
+	status, _, _ = rt401.postCompressedBatch(context.Background(), cfg401, gzBatch)
+	if status != deliveryPermanentErr {
+		t.Fatalf("expected 401 to return deliveryPermanentErr, got %v", status)
+	}
+	if fallbackIngestHits.Load() != beforeFallback {
+		t.Fatalf("expected 401 not to fail over to fallback")
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

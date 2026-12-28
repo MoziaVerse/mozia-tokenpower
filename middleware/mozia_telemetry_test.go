@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -1015,6 +1016,133 @@ func TestMoziaTelemetry_DynamicTimeoutWithoutRestart_AndSettingClamps(t *testing
 	status2, splittable2, errMsg2 := rt.postCompressedBatch(context.Background(), rt.getSetting(), gzData)
 	if status2 != deliveryOK || splittable2 || errMsg2 != "" {
 		t.Fatalf("expected deliveryOK after dynamic timeout raise to 1000ms, got status=%v splittable=%v err=%q", status2, splittable2, errMsg2)
+	}
+}
+
+type errBodyReader struct {
+	prefix []byte
+	err    error
+	sent   bool
+}
+
+func (r *errBodyReader) Read(p []byte) (int, error) {
+	if !r.sent && len(r.prefix) > 0 {
+		r.sent = true
+		n := copy(p, r.prefix)
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *errBodyReader) Close() error { return nil }
+
+func TestMoziaTelemetry_BodyReadErrors_SkipUnknownAndClassifyKnownModel(t *testing.T) {
+	const rawKey = "fixtureBodyErr01"
+	fp := ComputeMoziaKeyFingerprint("sk-" + rawKey)
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:      true,
+		QueueSize:    16,
+		MaxBodyBytes: 65536,
+		BatchSize:    10,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{
+		KeyID:        "key_be",
+		Fingerprint:  fp,
+		MemberCode:   "alice",
+		CaptureLevel: "prompt_and_reply",
+	}})
+
+	engine := gin.New()
+	engine.Use(MoziaContextCaptureAndStrip())
+	v1 := engine.Group("/v1")
+	v1.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1.Use(MoziaTelemetryCaptureWithRuntime(rt))
+
+	v1.POST("/responses", func(c *gin.Context) {
+		if _, err := common.GetRequestBody(c); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "无效的请求，" + err.Error(), "type": "new_api_error"}})
+			return
+		}
+		if c.GetHeader("X-Test-Force-Status") == "400" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "missing model", "type": "new_api_error"}})
+			return
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": "upstream overloaded", "type": "upstream_error"}})
+	})
+
+	v1beta := engine.Group("/v1beta")
+	v1beta.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1beta.Use(MoziaTelemetryCaptureWithRuntime(rt))
+	v1beta.POST("/models/*action", func(c *gin.Context) {
+		if _, err := common.GetRequestBody(c); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "无效的请求，" + err.Error(), "type": "new_api_error"}})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"candidates": []any{}})
+	})
+
+	// 1. Mid-upload unexpected EOF on /v1/responses -> 400 JSON error, unknown model, 0 tokens => MUST be skipped.
+	reqEOF := httptest.NewRequest(http.MethodPost, "/v1/responses", &errBodyReader{
+		prefix: []byte(`{"model":"gpt-6.3-astra","input":[`),
+		err:    io.ErrUnexpectedEOF,
+	})
+	engine.ServeHTTP(httptest.NewRecorder(), reqEOF)
+	if n := len(rt.queue); n != 0 {
+		ev := <-rt.queue
+		t.Fatalf("expected unexpected-EOF unknown-model request to be skipped, got event model=%q status=%d errType=%q", ev.Model, ev.HTTPStatus, ev.ErrorType)
+	}
+
+	// 2. Pre-routing 400 on /v1/responses with no model in body => MUST be skipped.
+	reqNoModel := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`))
+	reqNoModel.Header.Set("X-Test-Force-Status", "400")
+	engine.ServeHTTP(httptest.NewRecorder(), reqNoModel)
+	if n := len(rt.queue); n != 0 {
+		ev := <-rt.queue
+		t.Fatalf("expected pre-routing 400 unknown-model request to be skipped, got event model=%q status=%d errType=%q", ev.Model, ev.HTTPStatus, ev.ErrorType)
+	}
+
+	// 3. Mid-upload unexpected EOF on Gemini URL (model known from URL) => kept with error_type=network_error (NOT model_error).
+	reqGeminiEOF := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-hydrogen:streamGenerateContent", &errBodyReader{
+		err: io.ErrUnexpectedEOF,
+	})
+	engine.ServeHTTP(httptest.NewRecorder(), reqGeminiEOF)
+	if len(rt.queue) != 1 {
+		t.Fatalf("expected Gemini body-read error event to be enqueued, got queue len=%d", len(rt.queue))
+	}
+	evGeminiEOF := <-rt.queue
+	if evGeminiEOF.Model != "gemini-4-hydrogen" || evGeminiEOF.ErrorType != "network_error" {
+		t.Fatalf("expected model=gemini-4-hydrogen error_type=network_error, got model=%q error_type=%q", evGeminiEOF.Model, evGeminiEOF.ErrorType)
+	}
+
+	// 4. Mid-upload context.Canceled on Gemini URL => kept with error_type=cancelled.
+	reqGeminiCancel := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-hydrogen:streamGenerateContent", &errBodyReader{
+		err: context.Canceled,
+	})
+	engine.ServeHTTP(httptest.NewRecorder(), reqGeminiCancel)
+	if len(rt.queue) != 1 {
+		t.Fatalf("expected Gemini cancelled event to be enqueued, got queue len=%d", len(rt.queue))
+	}
+	evGeminiCancel := <-rt.queue
+	if evGeminiCancel.Model != "gemini-4-hydrogen" || evGeminiCancel.ErrorType != "cancelled" {
+		t.Fatalf("expected model=gemini-4-hydrogen error_type=cancelled, got model=%q error_type=%q", evGeminiCancel.Model, evGeminiCancel.ErrorType)
+	}
+
+	// 5. Genuine 503 model_error with known model => still enqueued as model_error.
+	req503 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hi"}`))
+	engine.ServeHTTP(httptest.NewRecorder(), req503)
+	if len(rt.queue) != 1 {
+		t.Fatalf("expected known-model 503 event to be enqueued, got queue len=%d", len(rt.queue))
+	}
+	ev503 := <-rt.queue
+	if ev503.Model != "gpt-6.3-astra" || ev503.ErrorType != "model_error" || ev503.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("expected gpt-6.3-astra 503 model_error, got model=%q status=%d errType=%q", ev503.Model, ev503.HTTPStatus, ev503.ErrorType)
 	}
 }
 

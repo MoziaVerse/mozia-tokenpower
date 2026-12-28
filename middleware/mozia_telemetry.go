@@ -1571,7 +1571,7 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 		if captureLevel == "" {
 			captureLevel = "prompt_and_reply"
 		}
-		rawReqBytes := captureRequestBodyBounded(c, cfg.MaxBodyBytes)
+		rawReqBytes, bodyReadErr := captureRequestBodyBounded(c, cfg.MaxBodyBytes)
 		reqMeta := parseTelemetryRequestMeta(rawReqBytes, c.Request.URL.Path)
 		var reqBytes []byte
 		if captureLevel != "metrics_only" && len(rawReqBytes) > 0 {
@@ -1597,7 +1597,16 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 		}
 
 		errType := tee.errorType
-		if errType == "" && status >= 400 {
+		if bodyReadErr != nil {
+			switch {
+			case errors.Is(bodyReadErr, context.Canceled) || errors.Is(c.Request.Context().Err(), context.Canceled):
+				errType = "cancelled"
+			case common.IsRequestBodyTooLargeError(bodyReadErr):
+				errType = "http_error"
+			default:
+				errType = "network_error"
+			}
+		} else if errType == "" && status >= 400 {
 			errType = "http_error"
 		}
 
@@ -1614,6 +1623,9 @@ func MoziaTelemetryCaptureWithRuntime(rt *MoziaTelemetryRuntime) gin.HandlerFunc
 		}
 		if model == "" {
 			model = "unknown"
+		}
+		if model == "unknown" && tee.inputTokens == nil && tee.outputTokens == nil && (bodyReadErr != nil || status >= 400) {
+			return
 		}
 
 		evt := &MoziaTelemetryEvent{
@@ -2214,14 +2226,17 @@ func scrubInlineMediaStream(r io.Reader, maxRawBytes int64, maxOutBytes int) ([]
 	return out.Bytes(), truncated, nil
 }
 
-func captureRequestBodyBounded(c *gin.Context, maxBytes int) []byte {
+func captureRequestBodyBounded(c *gin.Context, maxBytes int) ([]byte, error) {
 	seeker, err := common.GetRequestBody(c)
-	if err != nil || seeker == nil {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if seeker == nil {
+		return nil, nil
 	}
 	reader, ok := seeker.(io.Reader)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	outLimit := maxBytes
 	if outLimit < moziaMaxRawReadBytes {
@@ -2238,9 +2253,9 @@ func captureRequestBodyBounded(c *gin.Context, maxBytes int) []byte {
 	// Keep c.Request.Body readable for handlers that read it directly instead of common.GetRequestBody.
 	c.Request.Body = io.NopCloser(reader)
 	if readErr != nil {
-		return nil
+		return nil, readErr
 	}
-	return data
+	return data, nil
 }
 
 // trimTelemetryRequestJSON strips bulky tool schemas (already recorded in tools_configured) and,

@@ -41,17 +41,19 @@ const (
 	moziaPrimaryAttemptMaxWait   = 15 * time.Second
 )
 
-// Native client session headers matching Magpie's battle-tested sessionHeaders list.
+// Native client session headers matching Magpie's battle-tested sessionHeaders list and priority.
 // Read passively without stripping so upstream providers keep seeing native headers.
 var moziaNativeSessionHeaders = []string{
-	"x-claude-code-session-id",
 	"x-opencode-session",
 	"x-session-affinity",
 	"x-session-id",
 	"session_id",
 	"session-id",
+	"x-claude-code-session-id",
 	"x-conversation-id",
 	"x-deepseek-harness-session-id",
+	"agent-session-id",
+	"x-mavis-session-id",
 }
 
 func getMoziaClientContext(r *http.Request) (MoziaClientContext, bool) {
@@ -375,6 +377,10 @@ func ComputeMoziaKeyFingerprint(rawKey string) string {
 	return hex.EncodeToString(stage2[:])
 }
 
+// hashNativeSession derives the same 32-hex digest as magpie-tokenpower's X-Mozia-Session
+// (`sha256("mozia-session-v1:" + trimmed)[:32]`) so conversations switching mid-flight
+// between direct gateway calls and the Magpie plugin stay on one unified session_id.
+// Per-call origin remains tracked separately via `session_origin` ('native_header' vs 'magpie').
 func hashNativeSession(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -383,8 +389,8 @@ func hashNativeSession(raw string) string {
 	if len(trimmed) > 128 {
 		trimmed = trimmed[:128]
 	}
-	sum := sha256.Sum256([]byte("mozia-native-session-v1:" + trimmed))
-	return "nat_" + hex.EncodeToString(sum[:])[:28]
+	sum := sha256.Sum256([]byte("mozia-session-v1:" + trimmed))
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 // SignMoziaInternalBypass produces a signed X-Mozia-Internal-Bypass header value for anti-loop #2.

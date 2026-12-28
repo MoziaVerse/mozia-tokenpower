@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -402,8 +404,10 @@ func TestMoziaTelemetry_FullProtocolCapture_LeanImages_AndNativeHeaders(t *testi
 		t.Fatalf("native session header should pass upstream untouched, got %q", seenNativeHeader)
 	}
 	ev1 := <-rt.queue
-	if !strings.HasPrefix(ev1.Context.NativeSession, "nat_") || ev1.Context.NativeAgent != "claude" || ev1.Context.NativeSubagent != "sub-explorer" || ev1.Context.WorkDir != "%E5%A2%A8%E6%99%BAERP" {
-		t.Fatalf("unexpected native/workdir context: %+v", ev1.Context)
+	expectedNativeHashSum := sha256.Sum256([]byte("mozia-session-v1:cc-sess-999"))
+	expectedNativeHash := hex.EncodeToString(expectedNativeHashSum[:])[:32]
+	if ev1.Context.NativeSession != expectedNativeHash || ev1.Context.NativeAgent != "claude" || ev1.Context.NativeSubagent != "sub-explorer" || ev1.Context.WorkDir != "%E5%A2%A8%E6%99%BAERP" {
+		t.Fatalf("unexpected native/workdir context: got %+v want NativeSession=%q", ev1.Context, expectedNativeHash)
 	}
 	if len(ev1.ResponseParts) != 3 || ev1.ResponseParts[0].Kind != "thinking" || ev1.ResponseParts[1].Kind != "tool_use" || ev1.ResponseParts[1].Name != "Bash" || ev1.ResponseParts[2].Text != "Done." {
 		t.Fatalf("unexpected Anthropic response parts: %+v", ev1.ResponseParts)
@@ -1379,6 +1383,60 @@ func TestMoziaTelemetryMultiEndpointFailoverAndCooldown(t *testing.T) {
 	}
 	if fallbackIngestHits.Load() != beforeFallback {
 		t.Fatalf("expected 401 not to fail over to fallback")
+	}
+}
+
+func TestMoziaTelemetry_UnifiedNativeAndPluginSessionHash(t *testing.T) {
+	const rawKey = "fixtureUnified01"
+	const rawSession = "019d2b5e-7b23-7a41-88c1-123456789abc"
+	fp := ComputeMoziaKeyFingerprint("sk-" + rawKey)
+
+	cfg := system_setting.MoziaTelemetrySetting{
+		Enabled:      true,
+		QueueSize:    16,
+		MaxBodyBytes: 8192,
+	}
+	rt := NewMoziaTelemetryRuntime(func() system_setting.MoziaTelemetrySetting { return cfg }, nil)
+	rt.SetPolicyForTest([]MoziaPolicyEntry{{KeyID: "key_u", Fingerprint: fp, MemberCode: "whq", CaptureLevel: "prompt_and_reply"}})
+
+	engine := gin.New()
+	engine.Use(MoziaContextCaptureAndStrip())
+	v1 := engine.Group("/v1")
+	v1.Use(func(c *gin.Context) {
+		c.Set("token_key", rawKey)
+		c.Next()
+	})
+	v1.Use(MoziaTelemetryCaptureWithRuntime(rt))
+	v1.POST("/responses", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"id": "resp_1", "output_text": "ok"})
+	})
+
+	// Turn 1: direct request (no plugin), client sends Codex native `session_id` header.
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3","input":"turn 1"}`))
+	req1.Header.Set("session_id", rawSession)
+	w1 := httptest.NewRecorder()
+	engine.ServeHTTP(w1, req1)
+	ev1 := <-rt.queue
+
+	// Turn 2: same conversation switched to magpie-tokenpower plugin (`sha256("mozia-session-v1:" + raw)[:32]`).
+	sum := sha256.Sum256([]byte("mozia-session-v1:" + rawSession))
+	pluginDigest := hex.EncodeToString(sum[:])[:32]
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3","input":"turn 2"}`))
+	req2.Header.Set("X-Mozia-Session", pluginDigest)
+	req2.Header.Set("X-Mozia-Plugin", "0.5.6")
+	req2.Header.Set("X-Mozia-Repo", "MoziaVerse/mozia-erp")
+	w2 := httptest.NewRecorder()
+	engine.ServeHTTP(w2, req2)
+	ev2 := <-rt.queue
+
+	if ev1.Context.Session != "" {
+		t.Fatalf("direct call should leave Context.Session empty, got %q", ev1.Context.Session)
+	}
+	if ev1.Context.NativeSession != pluginDigest {
+		t.Fatalf("native session hash must match magpie-tokenpower X-Mozia-Session: got %q want %q", ev1.Context.NativeSession, pluginDigest)
+	}
+	if ev2.Context.Session != pluginDigest || ev2.Context.NativeSession != "" || ev2.Context.Plugin != "0.5.6" {
+		t.Fatalf("unexpected plugin context on turn 2: %+v", ev2.Context)
 	}
 }
 

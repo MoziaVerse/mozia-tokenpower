@@ -62,7 +62,13 @@ Start with `docker compose --env-file /opt/mozia/secrets/stack.env --profile htt
 Caddy obtains and renews certificates using HTTP-01 and forwards streaming
 responses without buffering. Port 80 must remain reachable for renewal.
 Cloudflare DNS records must point at this VPS and its SSL mode must be Full (strict).
-The trusted proxy ranges in Caddyfile must follow Cloudflare's published ranges.
+The trusted proxy ranges in `caddy/Caddyfile` must follow Cloudflare's published ranges
+plus the Tencent Cloud HK edge proxy (`43.161.243.24/32`) and Qiniu SG's L4 NAT range
+(`100.64.0.0/10`); keep origin ingress restricted to Cloudflare (for example via cloud
+firewall rules or Cloudflare Authenticated Origin Pulls). Compose mounts `./caddy` as a
+directory (`/etc/caddy:ro`) rather than a single file so Git updates never leave Caddy
+pinned to a stale inode; reload config changes with
+`docker exec mozia-caddy-1 caddy reload --config /etc/caddy/Caddyfile`.
 
 New API's `ServerAddress` and Sub2API's `frontend_url` match their HTTPS origins.
 Sub2API's `registration_enabled=false` and

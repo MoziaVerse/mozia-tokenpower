@@ -232,6 +232,12 @@ var (
 	CriticalRateLimitNum            = 20
 	CriticalRateLimitDuration int64 = 20 * 60
 
+	// IP-based rate limit for read-only API-key query endpoints (/api/usage/token/, /api/log/token),
+	// isolated from CriticalRateLimit so periodic quota polling cannot lock out login/auth flows.
+	TokenQueryRateLimitEnable         = true
+	TokenQueryRateLimitNum            = 60
+	TokenQueryRateLimitDuration int64 = 60
+
 	UploadRateLimitNum            = 10
 	UploadRateLimitDuration int64 = 60
 

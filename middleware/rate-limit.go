@@ -194,6 +194,16 @@ func CriticalRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// TokenQueryRateLimit limits read-only API-key query endpoints (/api/usage/token/,
+// /api/log/token) in a dedicated IP bucket so balance polling cannot exhaust the
+// CriticalRateLimit budget shared by authentication routes.
+func TokenQueryRateLimit() func(c *gin.Context) {
+	if !common.TokenQueryRateLimitEnable {
+		return defNext
+	}
+	return rateLimitFactory(common.TokenQueryRateLimitNum, common.TokenQueryRateLimitDuration, "TQ")
+}
+
 func UserCriticalRateLimit(scope string) func(c *gin.Context) {
 	if !common.CriticalRateLimitEnable {
 		return defNext

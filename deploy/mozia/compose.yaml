@@ -165,7 +165,7 @@ services:
       NEWAPI_DOMAIN: ${NEWAPI_DOMAIN:-localhost}
       SUB2API_DOMAIN: ${SUB2API_DOMAIN:-sub.localhost}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy:/etc/caddy:ro
       - caddy-data:/data
       - caddy-config:/config
     networks: [gateway]

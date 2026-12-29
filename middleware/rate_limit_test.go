@@ -290,3 +290,65 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		assert.Equal(t, "1", webCount)
 	})
 }
+
+func TestTokenQueryRateLimitUsesIsolatedBucket(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousQueryEnable, previousQueryNum, previousQueryDuration := common.TokenQueryRateLimitEnable, common.TokenQueryRateLimitNum, common.TokenQueryRateLimitDuration
+	previousCriticalEnable, previousCriticalNum, previousCriticalDuration := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+	t.Cleanup(func() {
+		common.TokenQueryRateLimitEnable, common.TokenQueryRateLimitNum, common.TokenQueryRateLimitDuration = previousQueryEnable, previousQueryNum, previousQueryDuration
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = previousCriticalEnable, previousCriticalNum, previousCriticalDuration
+	})
+	common.TokenQueryRateLimitEnable, common.TokenQueryRateLimitNum, common.TokenQueryRateLimitDuration = true, 2, 47
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 1, 1200
+
+	const clientIP = "192.0.2.80"
+	const remoteAddr = clientIP + ":12345"
+
+	t.Run("isolated from CriticalRateLimit", func(t *testing.T) {
+		redisServer, _ := useRateLimitMiniRedis(t)
+		router := gin.New()
+		require.NoError(t, router.SetTrustedProxies(nil))
+		router.GET("/api/usage/token/", TokenQueryRateLimit(), func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+		})
+		router.POST("/api/user/login", CriticalRateLimit(), func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+		})
+
+		assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/api/usage/token/", remoteAddr).Code)
+		assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/api/usage/token/", remoteAddr).Code)
+		limited := performRateLimitRequest(router, "/api/usage/token/", remoteAddr)
+		assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+		assert.Equal(t, "47", limited.Header().Get("Retry-After"))
+
+		// Exhausting the token-query bucket must not consume CriticalRateLimit slots.
+		loginRecorder := httptest.NewRecorder()
+		loginReq := httptest.NewRequest(http.MethodPost, "/api/user/login", nil)
+		loginReq.RemoteAddr = remoteAddr
+		router.ServeHTTP(loginRecorder, loginReq)
+		assert.Equal(t, http.StatusNoContent, loginRecorder.Code)
+
+		queryCount, err := redisServer.Get(redisIPRateLimitKey("TQ", clientIP))
+		require.NoError(t, err)
+		assert.Equal(t, "3", queryCount)
+		criticalCount, err := redisServer.Get(redisIPRateLimitKey("CT", clientIP))
+		require.NoError(t, err)
+		assert.Equal(t, "1", criticalCount)
+	})
+
+	t.Run("disabled passes through", func(t *testing.T) {
+		redisServer, _ := useRateLimitMiniRedis(t)
+		common.TokenQueryRateLimitEnable = false
+		router := gin.New()
+		require.NoError(t, router.SetTrustedProxies(nil))
+		router.GET("/api/usage/token/", TokenQueryRateLimit(), func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+		})
+
+		for range 4 {
+			assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/api/usage/token/", remoteAddr).Code)
+		}
+		assert.False(t, redisServer.Exists(redisIPRateLimitKey("TQ", clientIP)))
+	})
+}

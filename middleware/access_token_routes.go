@@ -188,6 +188,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/system-info/instances":               accessTokenScopeRule("ops:read"),
 	"DELETE /api/system-info/stale-instances":      accessTokenScopeRule("ops:write"),
 	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
+	"GET /api/system/mozia-telemetry/status":       accessTokenScopeRule("ops:read"),
+	"POST /api/system/mozia-telemetry/sync-policy": accessTokenScopeRule("ops:write"),
 
 	// router/api-router.go: /api/plugin/task
 	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),

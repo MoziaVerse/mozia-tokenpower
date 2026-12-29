@@ -28,6 +28,7 @@ SERVICES = {
     'sub2api': ('sub2api', 'mozia-sub2api', 'mozia-sub2api'),
 }
 CONTAINERS = {'newapi': 'mozia-tokenpower-1', 'sub2api': 'mozia-sub2api-1'}
+COMPANIONS = {'newapi': ('tokenpower-mcp', 'mozia-tokenpower-mcp-1')}
 
 
 def run(args, *, timeout=180, **kwargs):
@@ -95,6 +96,13 @@ def check_health(service, expected_image):
          '/dev/null', 'http://sub2api:8080/health'], timeout=20)
 
 
+def check_companion_health(container_name, expected_image):
+    current = inspect(container_name)
+    if (current['Image'] != expected_image or
+            current['State'].get('Health', {}).get('Status') != 'healthy'):
+        raise RuntimeError('Companion container image or health did not match')
+
+
 def emit(message):
     try:
         print(message, flush=True)
@@ -141,6 +149,11 @@ def deploy(key, revision, payload):
     for name, container in current.items():
         config['services'][name]['image'] = container['Image']
         config['services'][name].pop('build', None)
+    companion = COMPANIONS.get(service)
+    has_companion = companion is not None and companion[0] in config.get('services', {})
+    if has_companion:
+        config['services'][companion[0]]['image'] = previous['Image']
+        config['services'][companion[0]].pop('build', None)
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     backup = ROOT / 'backups' / f'{stamp}-{key}-{revision[:12]}'
@@ -161,6 +174,8 @@ def deploy(key, revision, payload):
     emit(f'Backup verified: {backup}')
 
     config['services'][service]['image'] = image
+    if has_companion:
+        config['services'][companion[0]]['image'] = image
     candidate = backup / 'candidate-compose.json'
     atomic_json(candidate, config)
     run(compose(candidate) + ['config', '--quiet'])
@@ -172,14 +187,21 @@ def deploy(key, revision, payload):
     if run(git + ['status', '--porcelain']).strip():
         raise RuntimeError('Server checkout changed during preparation')
     switched = False
+    companion_switched = False
     try:
         switched = True
         start_service(candidate, service)
         check_health(service, built['Id'])
+        if has_companion:
+            companion_switched = True
+            start_service(candidate, companion[0])
+            check_companion_health(companion[1], built['Id'])
         run(git + ['merge', '--ff-only', '--no-stat', revision])
         pins = {'services': {name: {'image': data['Config']['Image']}
                              for name, data in current.items()}}
         pins['services'][service]['image'] = image
+        if has_companion:
+            pins['services'][companion[0]] = {'image': image}
         atomic_json(backup / 'result.json', {
             'status': 'verified', 'service': key, 'revision': revision, 'image': image,
             'previous_image': previous['Image'], 'backup': str(backup),
@@ -193,6 +215,13 @@ def deploy(key, revision, payload):
             try:
                 start_service(old_config, service)
                 check_health(service, previous['Image'])
+                if companion_switched:
+                    try:
+                        start_service(old_config, companion[0])
+                        check_companion_health(companion[1], previous['Image'])
+                    except BaseException:
+                        # First rollout onto a previous image without /tokenpower-mcp: stop the failed companion cleanly.
+                        run(compose(old_config) + ['rm', '-sf', companion[0]])
                 emit('Previous application image restored and healthy. Database was not restored.')
             except BaseException:
                 emit('Automatic image recovery failed; operator attention is required. Backup retained.')

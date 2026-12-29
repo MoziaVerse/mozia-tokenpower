@@ -29,7 +29,9 @@ class DeploymentSafetyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             deploy.validate_payload({'digest': DIGEST, 'username': '-u other', 'token': 'x'})
 
-    def exercise_deployment(self, *, key='tokenpower', revision_label=SHA, backup_status=0, health_failure=False, record_failure=False):
+    def exercise_deployment(self, *, key='tokenpower', revision_label=SHA, backup_status=0,
+                            health_failure=False, record_failure=False, include_companion=False,
+                            companion_health_failure=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'backups').mkdir()
@@ -52,8 +54,10 @@ class DeploymentSafetyTests(unittest.TestCase):
                     if 'rev-parse' in args:
                         return SHA.encode()
                 if '--format' in args:
-                    return json.dumps({'services': {name: {'image': 'old/' + name, 'build': {}}
-                                                     for name in old}}).encode()
+                    services = {name: {'image': 'old/' + name, 'build': {}} for name in old}
+                    if include_companion:
+                        services['tokenpower-mcp'] = {'image': 'old/newapi'}
+                    return json.dumps({'services': services}).encode()
                 return b''
 
             def dump(args, **kwargs):
@@ -81,7 +85,10 @@ class DeploymentSafetyTests(unittest.TestCase):
                     patch.object(deploy, 'atomic_json', side_effect=record), \
                     patch.object(deploy, 'start_service', side_effect=start), \
                     patch.object(deploy, 'check_health', side_effect=[RuntimeError('unhealthy'), None]
-                                 if health_failure else None):
+                                 if health_failure else None), \
+                    patch.object(deploy, 'check_companion_health',
+                                 side_effect=[RuntimeError('mcp unhealthy'), None]
+                                 if companion_health_failure else None):
                 error = None
                 try:
                     deploy.deploy(key, SHA, {'digest': DIGEST, 'username': 'user', 'token': 'ephemeral'})
@@ -140,6 +147,20 @@ class DeploymentSafetyTests(unittest.TestCase):
         starts, error, pins = self.exercise_deployment(record_failure=True)
         self.assertIsInstance(error, OSError)
         self.assertEqual(starts[-1], ('sha256:old-newapi', 'newapi'))
+        self.assertIsNone(pins)
+
+    def test_companion_mcp_updates_and_pins_exact_same_digest(self):
+        starts, error, pins = self.exercise_deployment(include_companion=True)
+        self.assertIsNone(error)
+        expected = 'ghcr.io/moziaverse/mozia-tokenpower@' + DIGEST
+        self.assertEqual(starts, [(expected, 'newapi'), (expected, 'tokenpower-mcp')])
+        self.assertEqual(pins['services']['newapi']['image'], expected)
+        self.assertEqual(pins['services']['tokenpower-mcp']['image'], expected)
+
+    def test_unhealthy_companion_mcp_restores_both_services_without_mutating_pins(self):
+        starts, error, pins = self.exercise_deployment(include_companion=True, companion_health_failure=True)
+        self.assertIsNotNone(error)
+        self.assertEqual(starts[-2:], [('sha256:old-newapi', 'newapi'), ('sha256:old-newapi', 'tokenpower-mcp')])
         self.assertIsNone(pins)
 
 

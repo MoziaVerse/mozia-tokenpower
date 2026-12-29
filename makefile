@@ -49,6 +49,8 @@ test:
 	@cd relaykit && GOWORK=off go test ./...
 	@echo "Testing tokenkit Go module..."
 	@cd tokenkit && GOWORK=off go test ./...
+	@echo "Testing mcp-server Go module and contracts..."
+	@cd mcp-server && GOWORK=off go test ./... && GOWORK=off go run ./tools/contractcheck -repo ..
 
 reset-setup:
 	@echo "Resetting local setup wizard state..."

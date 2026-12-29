@@ -23,12 +23,14 @@ ADD go.mod go.sum ./
 # go.mod files must be present for go mod download to resolve the main module graph.
 ADD relaykit/go.mod ./relaykit/go.mod
 ADD tokenkit/go.mod ./tokenkit/go.mod
-RUN go mod download
+ADD mcp-server/go.mod mcp-server/go.sum ./mcp-server/
+RUN go mod download && cd mcp-server && go mod download
 
 COPY . .
 COPY --from=builder /build/web/dist ./web/dist
 ARG VERSION
 RUN go build -pgo="$(go list -m -f '{{.Dir}}' github.com/Calcium-Ion/moejs)/default.pgo" -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=${VERSION:-$(cat VERSION)}'" -o new-api
+RUN cd mcp-server && go build -ldflags "-s -w -X 'main.Revision=${VERSION:-$(cat ../VERSION)}'" -o /build/tokenpower-mcp ./cmd/tokenpower-mcp
 
 FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
 
@@ -38,6 +40,7 @@ RUN apt-get update \
     && update-ca-certificates
 
 COPY --from=builder2 /build/new-api /
+COPY --from=builder2 /build/tokenpower-mcp /
 COPY LICENSE NOTICE THIRD-PARTY-LICENSES.md /licenses/
 EXPOSE 3000
 WORKDIR /data

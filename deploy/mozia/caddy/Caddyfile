@@ -51,3 +51,19 @@
 		flush_interval -1
 	}
 }
+
+{$MCP_DOMAIN} {
+	tls {
+		client_auth {
+			mode require_and_verify
+			trust_pool file {
+				pem_file /etc/caddy/cloudflare-origin-pull-ca.pem
+			}
+		}
+	}
+	reverse_proxy tokenpower-mcp:8085 {
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Real-IP {client_ip}
+		flush_interval -1
+	}
+}

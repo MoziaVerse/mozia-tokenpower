@@ -48,6 +48,34 @@ services:
       retries: 5
       start_period: 120s
 
+  tokenpower-mcp:
+    <<: *common
+    container_name: mozia-tokenpower-mcp-1
+    image: ${NEWAPI_IMAGE:?Set the image built from the mozia commit}
+    entrypoint: ["/tokenpower-mcp"]
+    ports: ["127.0.0.1:8085:8085"]
+    environment:
+      NEWAPI_BASE_URL: http://newapi:3000
+      MCP_TRANSPORT: http
+      MCP_LISTEN: ":8085"
+      MCP_ALLOW: ${MCP_ALLOW:-write}
+      MCP_TOOLSETS: ${MCP_TOOLSETS:-}
+      MCP_CONFIRM_SECRET: ${MCP_CONFIRM_SECRET:-}
+      MCP_UPSTREAM_RPS: ${MCP_UPSTREAM_RPS:-1.5}
+      MCP_UPSTREAM_BURST: ${MCP_UPSTREAM_BURST:-10}
+      MCP_CACHE_TTL: ${MCP_CACHE_TTL:-20s}
+      MCP_LOG_LEVEL: ${MCP_LOG_LEVEL:-info}
+      TZ: Asia/Shanghai
+    depends_on:
+      newapi: {condition: service_healthy}
+    networks: [gateway]
+    healthcheck:
+      test: [CMD-SHELL, "wget -q -O /dev/null http://localhost:8085/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   sub2api:
     <<: *common
     image: ${SUB2API_IMAGE:?Set the image built from the mozia commit}
@@ -164,6 +192,7 @@ services:
     environment:
       NEWAPI_DOMAIN: ${NEWAPI_DOMAIN:-localhost}
       SUB2API_DOMAIN: ${SUB2API_DOMAIN:-sub.localhost}
+      MCP_DOMAIN: ${MCP_DOMAIN:-mcp.localhost}
     volumes:
       - ./caddy:/etc/caddy:ro
       - caddy-data:/data

@@ -1,0 +1,99 @@
+name: tokenpower-monitoring-agent
+
+services:
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: tokenpower-node-exporter
+    restart: unless-stopped
+    command:
+      - "--path.rootfs=/host"
+      - "--web.listen-address=0.0.0.0:${NODE_EXPORTER_PORT:-9100}"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc|var/lib/docker/.+|run/docker/.+)($|/)"
+    ports:
+      - "${AGENT_BIND_IP:-127.0.0.1}:${NODE_EXPORTER_PORT:-9100}:9100"
+    volumes:
+      - /:/host:ro,rslave
+    mem_limit: 64m
+
+  cadvisor:
+    image: ${CADVISOR_IMAGE:-gcr.m.daocloud.io/cadvisor/cadvisor:v0.55.1}
+    container_name: tokenpower-cadvisor
+    restart: unless-stopped
+    privileged: true
+    command:
+      - "--housekeeping_interval=15s"
+      - "--docker_only=true"
+      - "--store_container_labels=false"
+    ports:
+      - "${AGENT_BIND_IP:-127.0.0.1}:${CADVISOR_PORT:-8088}:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    mem_limit: 128m
+
+  newapi-postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    container_name: tokenpower-newapi-postgres-exporter
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: ${NEWAPI_PG_EXPORTER_DSN:?set NEWAPI_PG_EXPORTER_DSN}
+      PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres_exporter/queries.yaml
+    ports:
+      - "${AGENT_BIND_IP:-127.0.0.1}:${NEWAPI_POSTGRES_EXPORTER_PORT:-9187}:9187"
+    volumes:
+      - ./postgres/queries.yaml:/etc/postgres_exporter/queries.yaml:ro
+    networks:
+      - newapi-data
+    mem_limit: 64m
+
+  sub2api-postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    container_name: tokenpower-sub2api-postgres-exporter
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: ${SUB2API_PG_EXPORTER_DSN:?set SUB2API_PG_EXPORTER_DSN}
+      PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres_exporter/queries.yaml
+    ports:
+      - "${AGENT_BIND_IP:-127.0.0.1}:${SUB2API_POSTGRES_EXPORTER_PORT:-9188}:9187"
+    volumes:
+      - ./postgres/queries.yaml:/etc/postgres_exporter/queries.yaml:ro
+    networks:
+      - sub2api-data
+    mem_limit: 64m
+
+  newapi-redis-exporter:
+    image: oliver006/redis_exporter:v1.67.0-alpine
+    container_name: tokenpower-newapi-redis-exporter
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: ${NEWAPI_REDIS_EXPORTER_ADDR:-redis://newapi-redis:6379}
+      REDIS_PASSWORD: ${NEWAPI_REDIS_EXPORTER_PASSWORD:-}
+    ports:
+      - "${AGENT_BIND_IP:-127.0.0.1}:${NEWAPI_REDIS_EXPORTER_PORT:-9121}:9121"
+    networks:
+      - newapi-data
+    mem_limit: 64m
+
+  sub2api-redis-exporter:
+    image: oliver006/redis_exporter:v1.67.0-alpine
+    container_name: tokenpower-sub2api-redis-exporter
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: ${SUB2API_REDIS_EXPORTER_ADDR:-redis://sub2api-redis:6379}
+      REDIS_PASSWORD: ${SUB2API_REDIS_EXPORTER_PASSWORD:-}
+    ports:
+      - "${AGENT_BIND_IP:-127.0.0.1}:${SUB2API_REDIS_EXPORTER_PORT:-9122}:9121"
+    networks:
+      - sub2api-data
+    mem_limit: 64m
+
+networks:
+  newapi-data:
+    external: true
+    name: ${NEWAPI_DOCKER_NETWORK:-mozia_newapi-data}
+  sub2api-data:
+    external: true
+    name: ${SUB2API_DOCKER_NETWORK:-mozia_sub2api-data}

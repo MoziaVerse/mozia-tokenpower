@@ -215,8 +215,10 @@ type RelayInfo struct {
 	// requestInferredToolKey is the tool-price key RecordRequestInferredToolCall
 	// billed for the current channel attempt.
 	requestInferredToolKey string
-	// PerformanceOutputTokens is captured by settlement and sampled once at
-	// the request boundary, independently of billing success or failure.
+	// PerformanceInputTokens and PerformanceOutputTokens are captured by
+	// settlement and sampled once at the request boundary, independently of
+	// billing success or failure.
+	PerformanceInputTokens       int64
 	PerformanceOutputTokens      int64
 	PerformanceBusinessRejection bool
 

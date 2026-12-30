@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/metrics"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
@@ -181,6 +183,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
+			metrics.ObserveChannelAttempt(relayInfo.OriginModelName, relayInfo.UsingGroup, "unknown", "channel_select_error", retryParam.GetRetry() > 0)
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
 			break
@@ -215,12 +218,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			metrics.ObserveChannelAttempt(relayInfo.OriginModelName, relayInfo.UsingGroup, strconv.Itoa(channel.Id), "success", retryParam.GetRetry() > 0)
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			return
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		metrics.ObserveChannelAttempt(relayInfo.OriginModelName, relayInfo.UsingGroup, strconv.Itoa(channel.Id), "failure", retryParam.GetRetry() > 0)
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())

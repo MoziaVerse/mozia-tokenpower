@@ -24,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pkg/metrics"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	"github.com/QuantumNous/new-api/relay"
@@ -61,6 +62,11 @@ func main() {
 	if err != nil {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
+	}
+	metrics.Init()
+	metrics.SetBuildInfo(common.Version)
+	if err := metrics.Start(); err != nil {
+		common.SysError(common.LogText("failed to start internal metrics server: %s", err.Error()))
 	}
 
 	common.SysLog(common.LogText("New API %s started", common.Version))
@@ -224,6 +230,7 @@ func main() {
 	}()
 
 	time.Sleep(100 * time.Millisecond)
+	metrics.SetReady(true)
 
 	common.LogStartupSuccess(startTime, port)
 
@@ -236,8 +243,12 @@ func main() {
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	metrics.SetReady(false)
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	}
+	if err := metrics.Shutdown(ctx); err != nil {
+		common.SysError(common.LogText("metrics server forced to shutdown: %v", err))
 	}
 	// 排空遥测队列（5s 内尽力投递，超时自动落盘 Spool 防止重启丢数）
 	middleware.DefaultMoziaTelemetry().Shutdown(5 * time.Second)

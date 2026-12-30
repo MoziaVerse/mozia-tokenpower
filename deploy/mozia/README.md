@@ -26,6 +26,25 @@ target `linux/amd64`; production uses the shared-IP SSH port 10046.
 PostgreSQL 18 and Redis are separate for each service, with persistent volumes
 and private data networks. No database or Redis port is published.
 
+## Internal monitoring
+
+TokenPower monitoring is collected by the existing MoziaAI monitoring host. The
+business service keeps its customer ports and domains. Add the protected values
+below to `/opt/mozia/secrets/stack.env` before recreating the `newapi` service.
+
+```dotenv
+TOKENPOWER_METRICS_BIND=0.0.0.0:9091
+TOKENPOWER_METRICS_HOST_IP=<business-host-private-ip>
+TOKENPOWER_METRICS_PORT=9091
+TOKENPOWER_METRICS_TOKEN=<random-secret-shared-with-monitoring-host>
+```
+
+The metrics listener serves `/metrics` and `/readyz` on the private host
+address. It is not routed through the public Caddy domains. Run the collector
+agent from the TokenPower `monitoring/` directory and allow only the MoziaAI
+monitoring host to reach ports `9091`, `9100`, `8088`, `9187`, `9188`, `9121`
+and `9122`.
+
 Sub2API runs in standard mode. The ordinary user `Mozia-TokenPower` is the dedicated
 New API upstream identity, with separate OpenAI and Anthropic model API keys.
 It is restricted to `openai-default` and `anthropic-default`, starts with an

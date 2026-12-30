@@ -15,6 +15,8 @@ logs
 web/dist
 web/node_modules
 .env
+monitoring/.env.agent
+monitoring/prometheus/targets/
 one-api
 new-api
 /__debug_bin*

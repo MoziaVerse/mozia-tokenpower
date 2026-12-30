@@ -736,7 +736,7 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 				db, _ := newAuditTestDatabase(t, database.name, dsn)
 				model.DB = db
 				common.SetDatabaseTypes(database.typ, database.typ)
-				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}))
+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}, &model.Option{}))
 				// Initialize production column quoting as well as the existing audit table.
 				require.NoError(t, model.InitLogDB())
 				if separateLog {
@@ -744,6 +744,7 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 					model.LOG_DB = logDB
 					require.NoError(t, model.MigrateAuditLogs())
 				}
+				require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 				versionSQL := "SELECT version()"
 				if database.name == "sqlite" {
 					versionSQL = "SELECT sqlite_version()"

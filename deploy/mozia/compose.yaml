@@ -20,7 +20,12 @@ services:
         VERSION: ${NEWAPI_REVISION:?required}
       labels:
         org.opencontainers.image.revision: ${NEWAPI_REVISION:?required}
-    ports: ["127.0.0.1:3000:3000"]
+    ports:
+      - "127.0.0.1:3000:3000"
+      # Keep the metrics listener off the public Caddy path. Set
+      # TOKENPOWER_METRICS_HOST_IP to the business host's private/VPN IP when
+      # the Mozia Prometheus server is ready to scrape it.
+      - "${TOKENPOWER_METRICS_HOST_IP:-127.0.0.1}:${TOKENPOWER_METRICS_PORT:-9091}:9091"
     volumes: [newapi-data:/data]
     environment:
       SQL_DSN: postgresql://newapi:${NEWAPI_DB_PASSWORD:?required}@newapi-postgres:5432/newapi?sslmode=disable
@@ -37,6 +42,8 @@ services:
       GOMEMLIMIT: ${NEWAPI_GOMEMLIMIT:-1200MiB}
       SQL_MAX_OPEN_CONNS: "20"
       SQL_MAX_IDLE_CONNS: "5"
+      TOKENPOWER_METRICS_BIND: ${TOKENPOWER_METRICS_BIND:-}
+      TOKENPOWER_METRICS_TOKEN: ${TOKENPOWER_METRICS_TOKEN:-}
     depends_on:
       newapi-postgres: {condition: service_healthy}
       newapi-redis: {condition: service_healthy}

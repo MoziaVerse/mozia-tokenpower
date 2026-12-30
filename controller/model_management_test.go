@@ -33,6 +33,7 @@ import (
 func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	t.Helper()
 	database, isolatedDSN := newAuditTestDatabase(t, kind, dsn)
+	databaseHandles := []*gorm.DB{database}
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
 	previousMaster, previousSQLite := common.IsMasterNode, common.SQLitePath
@@ -63,6 +64,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitDB())
 	database = model.DB
+	databaseHandles = append(databaseHandles, database)
 	model.LOG_DB = database
 	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}))
 	for _, value := range restoreRatios {
@@ -85,9 +87,19 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 		common.IsMasterNode, common.SQLitePath = previousMaster, previousSQLite
 		common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
 		common.SetDatabaseTypes(previousMain, previousLog)
-		connection, err := database.DB()
-		if err == nil {
-			require.NoError(t, connection.Close())
+		seen := make(map[*gorm.DB]struct{}, len(databaseHandles))
+		for _, handle := range databaseHandles {
+			if handle == nil {
+				continue
+			}
+			if _, exists := seen[handle]; exists {
+				continue
+			}
+			seen[handle] = struct{}{}
+			connection, err := handle.DB()
+			if err == nil {
+				_ = connection.Close()
+			}
 		}
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 	})
